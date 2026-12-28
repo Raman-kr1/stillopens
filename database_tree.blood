@@ -1,0 +1,288 @@
+namespace stillopens.database
+
+/// One page to check, and what the pages above it say about it: the page that names it, how far down
+/// it is, and the lowest and highest row number it can hold.
+@derive(Copy)
+priv struct Visit { priv page: u64, priv from: u64, priv depth: u64, priv low: i64, priv high: i64 }
+
+/// One table or index while its pages are checked.
+priv struct Tree {
+    priv todo: Vec<Visit>
+    /// Page 1 is the table that lists all tables and indexes.
+    priv list: bool
+    /// Tables number their rows, indexes don't.
+    priv numbered: bool = false
+    /// How far down the pages without pages below them are, once one was seen.
+    priv bottom: Option<u64> = .None
+}
+
+/// Checks the table or index that starts on page `root`, which is claimed already.
+priv fn check_tree(mut w: Walk, pages: Pages, root: u64) {
+    let tree = Tree { todo: [Visit { page: root, from: root, depth: 0, low: std.i64.MIN, high: std.i64.MAX }], list: root == 1 }
+    while tree.todo.len() > 0 {
+        let v = tree.todo[tree.todo.len() - 1]
+        tree.todo.truncate(tree.todo.len() - 1)
+        let .Some(page) = page_at(pages, v.page) else { w.missing = true; continue }
+        if !check_page(mut w, pages, page[..w.usable], v, mut tree) { mark_broken(mut w, v.page) }
+    }
+}
+
+/// A number of 1 to 9 bytes at `at`, and where it ends. The end is 0 if `d` stops before that.
+@inline
+@overflow(wrap)
+priv fn varint(d: [u8], at: u64) -> (u64, u64) {
+    if at < d.len() && d[at] < 0x80 { return (d[at].to_u64(), at + 1) }
+    long_varint(d, at)
+}
+
+@overflow(wrap)
+priv fn long_varint(d: [u8], at: u64) -> (u64, u64) {
+    let v: u64 = 0
+    for i in at..d.len() {
+        if i == at + 8 { return ((v << 8) | d[i].to_u64(), i + 1) }
+        v = (v << 7) | (d[i] & 0x7f).to_u64()
+        if d[i] < 0x80 { return (v, i + 1) }
+    }
+    (0, 0)
+}
+
+/// Where the parts of a page are.
+@derive(Copy)
+priv struct Layout {
+    /// The page has no pages below it.
+    priv leaf: bool
+    priv numbered: bool
+    priv head: u64
+    /// The list of the places of the cells.
+    priv array: u64
+    priv cells: u64
+    /// Where the cells start; before that is unused space.
+    priv content: u64
+}
+
+/// Checks one page of a table or index and adds the pages below it to `tree.todo`. False if the
+/// page is broken.
+priv fn check_page(mut w: Walk, pages: Pages, page: [u8], v: Visit, mut tree: Tree) -> bool {
+    let head: u64 = if v.page == 1 { 100 } else { 0 }
+    let kind = page[head]
+    if kind != 2 && kind != 5 && kind != 10 && kind != 13 { return false }
+    let content = std.bytes.load_u16_be(page, head + 5).to_u64()
+    let l = Layout {
+        leaf: kind >= 10,
+        numbered: kind & 1 != 0,
+        head,
+        array: head + if kind >= 10 { 8 } else { 12 },
+        cells: std.bytes.load_u16_be(page, head + 3).to_u64(),
+        content: if content == 0 { 65536 } else { content },
+    }
+    if l.content > page.len() || l.array + 2 * l.cells > l.content { return false }
+    if v.depth == 0 { tree.numbered = l.numbered } else if l.numbered != tree.numbered { return false }
+    // Only an empty table has a page without cells. Page 1 is special: it has less room than the
+    // others, so it can have one page below it and no cells.
+    if l.cells == 0 && (v.depth > 0 || !l.leaf && v.page != 1) { return false }
+    if l.leaf {
+        if tree.bottom is .Some(bottom) { if bottom != v.depth { mark_broken(mut w, v.from) } } else { tree.bottom = .Some(v.depth) }
+    }
+    if !check_cells(mut w, pages, page, v, l, tree.list) || !covered(mut w, page, l) {
+        std.slice.fill(mut w.sizes, 0)
+        return false
+    }
+    l.leaf || push_below(mut w, pages, page, v, l, mut tree)
+}
+
+/// Checks every cell of a page: its place, its size, its row number, and the row itself. Leaves the
+/// sizes in `w.sizes`.
+priv fn check_cells(mut w: Walk, pages: Pages, page: [u8], v: Visit, l: Layout, list: bool) -> bool {
+    let usable = page.len()
+    // A row of more than `most` bytes goes on in other pages, and `least` bytes or more stay here.
+    let least = (usable - 12) * 32 / 255 - 23
+    let most = if l.numbered { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    let last = v.low
+    for i in 0..l.cells {
+        let start = std.bytes.load_u16_be(page, l.array + 2 * i).to_u64()
+        if start < l.content || start > usable - 4 { return false }
+        let at = if l.leaf { start } else { start + 4 }
+        let total: u64 = 0
+        if l.leaf || !l.numbered {
+            let (value, next) = varint(page, at)
+            if next == 0 || value > 0x7fff_ffff { return false }
+            total = value
+            at = next
+        }
+        if l.numbered {
+            let (value, next) = varint(page, at)
+            let number = value.to_i64()
+            if next == 0 || number < last || i > 0 && number == last { return false }
+            last = number
+            at = next
+        }
+        let local = total
+        if total > most {
+            local = least + (total - least) % (usable - 4)
+            if local > most { local = least }
+        }
+        let end = at + local + if local < total { 4 } else { 0 }
+        if end > usable || w.sizes[start] != 0 { return false }
+        w.sizes[start] = (std.num.max(end, start + 4) - start).to_u16()
+        if total > 0 {
+            let more: u64 = if local < total { std.bytes.load_u32_be(page, end - 4).to_u64() } else { 0 }
+            if !check_row(mut w, pages, page[at..at + local], total, more, v.page, list) { return false }
+        }
+    }
+    if l.leaf { last <= v.high } else { !l.numbered || last < v.high }
+}
+
+/// Whether cells and free blocks fill the page from `l.content` to its end, with nothing used twice
+/// and exactly as many loose bytes as the page says. Clears `w.sizes` if so.
+priv fn covered(mut w: Walk, page: [u8], l: Layout) -> bool {
+    let usable = page.len()
+    let parts = l.cells
+    let block = std.bytes.load_u16_be(page, l.head + 1).to_u64()
+    while block != 0 {
+        if block < l.content || block > usable - 4 { return false }
+        let next = std.bytes.load_u16_be(page, block).to_u64()
+        let size = std.bytes.load_u16_be(page, block + 2).to_u64()
+        if size < 4 || size > usable - block || w.sizes[block] != 0 { return false }
+        if next != 0 && next < block + size + 4 { return false }
+        w.sizes[block] = size.to_u16()
+        parts += 1
+        block = next
+    }
+    let at = l.content
+    let loose: u64 = 0
+    while at < usable {
+        let size = w.sizes[at].to_u64()
+        if size == 0 {
+            loose += 1
+            at += 1
+        } else {
+            w.sizes[at] = 0
+            parts -= 1
+            at += size
+        }
+    }
+    parts == 0 && loose == page[l.head + 7].to_u64()
+}
+
+/// Adds the pages below a sound page to `tree.todo`, the last one first, so that they are read in
+/// order. False if one of them can't be there.
+priv fn push_below(mut w: Walk, pages: Pages, page: [u8], v: Visit, l: Layout, mut tree: Tree) -> bool {
+    // SQLite itself refuses to go deeper.
+    if v.depth == 19 { return false }
+    let fine = true
+    let child = std.bytes.load_u32_be(page, l.head + 8).to_u64()
+    let high = v.high
+    let left = l.cells
+    while true {
+        let low = v.low
+        let next: u64 = 0
+        if left > 0 {
+            let at = std.bytes.load_u16_be(page, l.array + 2 * (left - 1)).to_u64()
+            next = std.bytes.load_u32_be(page, at).to_u64()
+            if l.numbered { low = varint(page, at + 4).0.to_i64() + 1 }
+        }
+        if claim(mut w, pages, child, 5, v.page) {
+            tree.todo.push(Visit { page: child, from: v.page, depth: v.depth + 1, low, high })
+        } else {
+            fine = false
+        }
+        if left == 0 { break }
+        child = next
+        if l.numbered { high = low - 1 }
+        left -= 1
+    }
+    fine
+}
+
+/// Checks one row of `total` bytes. `local` is the part of it on page `owner`, `more` the page where
+/// it goes on. False if `owner` is broken.
+priv fn check_row(mut w: Walk, pages: Pages, local: [u8], total: u64, more: u64, owner: u64, list: bool) -> bool {
+    let (head, next) = varint(local, 0)
+    if next == 0 || head > total { return false }
+    let want = if list { total } else { head }
+    let gather = want > local.len()
+    if local.len() < total {
+        w.row.clear()
+        if gather { w.row.push_bytes(local) }
+        if !follow(mut w, pages, owner, more, total - local.len(), if gather { want } else { 0 }) { return true }
+    }
+    let row: [u8] = if gather { w.row.view_of() } else { local }
+    if !filled(row, total) { return false }
+    if list {
+        let root = root_of(row)
+        if root != 0 { w.roots.push((root, owner)) }
+    }
+    true
+}
+
+/// Follows a row of `rest` more bytes through its extra pages, from `first` on, and adds them to
+/// `w.row` until that has `want` bytes. False if the pages don't fit the row; the page with the
+/// wrong number is marked then.
+priv fn follow(mut w: Walk, pages: Pages, owner: u64, first: u64, rest: u64, want: u64) -> bool {
+    let from = owner
+    let next = first
+    let left = rest
+    while left > 0 {
+        if !claim(mut w, pages, next, if from == owner { 3 } else { 4 }, from) {
+            mark_broken(mut w, from)
+            return false
+        }
+        let .Some(page) = page_at(pages, next) else { w.missing = true; return false }
+        let part = std.num.min(left, w.usable - 4)
+        if w.row.len() < want { w.row.push_bytes(page[4..4 + part]) }
+        left -= part
+        from = next
+        next = std.bytes.load_u32_be(page, 0).to_u64()
+    }
+    if next != 0 { mark_broken(mut w, from) }
+    next == 0
+}
+
+/// The sizes of the column types 0 to 11.
+priv const SIZES: [u8; 12] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0]
+
+@inline
+priv fn column_size(kind: u64) -> u64 { if kind < 12 { SIZES[kind].to_u64() } else { (kind - 12) / 2 } }
+
+/// Whether the columns of a row fill its `total` bytes exactly. `row` has at least the list of
+/// column types at its start.
+priv fn filled(row: [u8], total: u64) -> bool {
+    let (head, first) = varint(row, 0)
+    // SQLite never writes this, but reads it as a row of empty columns.
+    if head == 0 { return true }
+    let kinds = row[..head]
+    let at = first
+    let left = total - head
+    while at < head {
+        let (kind, next) = varint(kinds, at)
+        let size = column_size(kind)
+        if next == 0 || size > left { return false }
+        left -= size
+        at = next
+    }
+    at == head && left == 0
+}
+
+/// The first page of a table or index from its row in the list of tables: type, name, table name,
+/// first page, SQL text. 0 for a view or a trigger.
+priv fn root_of(row: [u8]) -> u64 {
+    let (head, first) = varint(row, 0)
+    let at = first
+    let value = head
+    for column in 0..4 {
+        if at >= head { return 0 }
+        let (kind, next) = varint(row, at)
+        let size = column_size(kind)
+        if column == 3 {
+            if kind == 9 { return 1 }
+            if kind == 0 || kind > 6 { return 0 }
+            let page: u64 = 0
+            // A number below zero ends up far above any page number.
+            for i in value..value + size { page = (page << 8) | row[i].to_u64() }
+            return if row[value] >= 0x80 { std.u64.MAX } else { page }
+        }
+        value += size
+        at = next
+    }
+    0
+}

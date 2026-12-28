@@ -1,0 +1,63 @@
+namespace stillopens.database
+
+/// What a `-wal` file adds to its database: `at` has the offset of the newest copy of each page by
+/// page number (0 if there is none), `count` is the size of the database in pages after the last
+/// finished change. `count` is 0 if the file adds nothing.
+priv struct Newer { priv at: Vec<u64>, priv size: u64, priv count: u64 }
+
+/// The running checksum of a `-wal` file after `d`, whose length is a multiple of 8.
+@overflow(wrap)
+priv fn wal_sum(d: [u8], big: bool, from: (u32, u32)) -> (u32, u32) {
+    let (a, b) = from
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let x = std.bytes.load_u32_le(d, at)
+        let y = std.bytes.load_u32_le(d, at + 4)
+        a += b + if big { x.swap_bytes() } else { x }
+        b += a + if big { y.swap_bytes() } else { y }
+        at += 8
+    }
+    (a, b)
+}
+
+priv fn sum_at(d: [u8], at: u64) -> (u32, u32) { (std.bytes.load_u32_be(d, at), std.bytes.load_u32_be(d, at + 4)) }
+
+/// Reads a `-wal` file as SQLite does when it opens the database: everything after the first record
+/// that doesn't fit, and every change without an end, is left over from earlier and doesn't count.
+/// `at` stays empty for a database of more than `most` pages.
+priv fn read_wal(wal: [u8], most: u64) -> Newer {
+    let none = Newer { at: [], size: 0, count: 0 }
+    if wal.len() < 32 { return none }
+    let magic = std.bytes.load_u32_be(wal, 0)
+    let size = std.bytes.load_u32_be(wal, 8).to_u64()
+    if magic & 0xffff_fffe != 0x377f_0682 || size < 512 || size > 65536 || size & (size - 1) != 0 { return none }
+    let big = magic & 1 != 0
+    let sum = wal_sum(wal[..24], big, (0, 0))
+    if sum != sum_at(wal, 24) || std.bytes.load_u32_be(wal, 4) != 3_007_000 { return none }
+
+    let count: u64 = 0
+    let end: u64 = 32
+    let at: u64 = 32
+    while wal.len() - at >= 24 + size {
+        if std.bytes.load_u32_be(wal, at) == 0 || !std.bytes.eq(wal[at + 8..at + 16], wal[16..24]) { break }
+        sum = wal_sum(wal[at..at + 8], big, sum)
+        sum = wal_sum(wal[at + 24..at + 24 + size], big, sum)
+        if sum != sum_at(wal, at + 16) { break }
+        at += 24 + size
+        let pages = std.bytes.load_u32_be(wal, at - size - 20).to_u64()
+        if pages != 0 {
+            count = pages
+            end = at
+        }
+    }
+    if count == 0 { return none }
+    if count > most { return Newer { at: [], size, count } }
+    let offsets = Vec.filled<u64>(count + 1, 0)
+    at = 32
+    while at < end {
+        let n = std.bytes.load_u32_be(wal, at).to_u64()
+        if n <= count { offsets[n] = at + 24 }
+        at += 24 + size
+    }
+    Newer { at: offsets, size, count }
+}
