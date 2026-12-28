@@ -7,9 +7,13 @@ priv const BLOCK: u64 = 512
 priv fn tar_number(field: [u8]) -> Option<u64> {
     try {
         if field[0] & 0x80 == 0 {
-            let digits = std.bytes.trim_ascii_start(field)
+            // Some old programs wrote a zero in front.
+            let digits = std.bytes.trim_ascii_start(field[if field[0] == 0 { 1 } else { 0 }..])
+            if digits.len() == 0 || digits[0] == 0 { return .Some(0) }
             let at: u64 = 0
-            return .Some(if digits.len() == 0 || digits[0] == 0 { 0 } else { std.bytes.parse_u64(digits, 8, mut at)? })
+            let n = std.bytes.parse_u64(digits, 8, mut at)?
+            // GNU tar doesn't read a number with anything else behind it either.
+            return if at == digits.len() || digits[at] == 0 || digits[at] == ' ' { .Some(n) } else { .None }
         }
         let n = (field[0] & 0x7f).to_u64()
         for b in field[1..] { n = n.checked_mul(256)?.checked_add(b.to_u64())? }
@@ -70,6 +74,7 @@ pub fn check_tar(data: [u8]) -> stillopens.Verdict {
             // 10240 bytes, so files behind any other number of zeros belong to this archive.
             if !ends && more % 10_240 != 0 { return .Damaged { why: "a part in the middle of the file is only zeros" } }
             // Nobody fills up more than 1 MB, or starts with it in the middle of a file.
+            // ponytail: fewer zeros look like a normal end, so a copy that stopped shortly before the end is missed.
             if open || (more - at > 1_100_000 && at >= 4096 && is_zero(data[at - 4096..at])) { return .Damaged { why: "the rest of the file is only zeros" } }
             return .Good
         }
@@ -79,6 +84,7 @@ pub fn check_tar(data: [u8]) -> stillopens.Verdict {
         let kind = head[156]
         let body = at + BLOCK
         // Old sparse files have a list of their holes here, which isn't part of the size.
+        // ponytail: the list itself isn't checked.
         let list = if kind == 'S' { head[482] } else { 0 }
         while list != 0 {
             if data.len() - body < BLOCK { return .Damaged { why: "the end of the file is missing" } }

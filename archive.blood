@@ -1,5 +1,5 @@
 /// Checks archives and packed files. Everything is unpacked in small steps and thrown away again, so even a
-/// huge file needs little memory. Only xz files must fit into memory.
+/// huge file needs little memory.
 namespace stillopens.archive
 
 /// Packed bytes handed over at a time, and the most unpacked bytes taken back at a time.
@@ -65,7 +65,9 @@ pub fn check_gzip(data: [u8]) -> stillopens.Verdict {
 }
 
 pub fn check_xz(data: [u8]) -> stillopens.Verdict {
-    let out: Vec<u8> = []
+    // ponytail: the xz package keeps everything it unpacks in memory, so nothing beyond MAX_UNPACKED gets checked.
+    // Room that isn't written to costs nothing, but moving to a bigger place takes up to three times the memory.
+    let out = Vec.with_capacity<u8>(std.num.min<u64>(data.len().saturating_mul(20), stillopens.MAX_UNPACKED))
     match try { xz.decompress_into(data, .{ max_out: stillopens.MAX_UNPACKED, max_dict: std.u64.MAX, max_blocks: std.u64.MAX }, mut out)? } {
         // Other bytes behind the end do no harm.
         .Ok(_) | .Err(.TrailingData) => .Good,

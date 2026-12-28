@@ -126,6 +126,8 @@ test "what a zip says twice may differ, but not by a single bit" {
         let name = FIRST_DATA - 17
         assert check_zip(patch(zip, name, b"letters\\")) == .Good
         assert check_zip(patch(zip, name, b"lettess")) == damaged_because("extra information is damaged, the files inside still open")
+        // The data isn't locked, whatever the header in front of it says.
+        assert check_zip(patch(zip, FIRST_DATA - 17 - 24, b"\x01")) == damaged_because("extra information is damaged, the files inside still open")
         // The checksum was never filled in.
         assert check_zip(patch(zip, FIRST_IN_LIST + 16, zeros(4))) == .Good
         // The size of the packed data includes the first bytes behind it.
@@ -211,6 +213,7 @@ test "a tar may say sizes in many ways" {
     let next = file(b"next", b"5", b"hello")
     assert check_tar(join(file(b"plain bytes", b"\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03", b"abc"), next)) == .Good
     assert check_tar(join(file(b"spaces", b"          3 ", b"abc"), next)) == .Good
+    assert check_tar(join(file(b"a zero in front", b"\x000000000003", b"abc"), next)) == .Good
     assert check_tar(join(join(header(b"about the next", 'x', b"12", 0), patch(zeros(BLOCK), 0, b"10 size=3\n")), join(file(b"none", b"", b"abc"), next))) == .Good
     // Links have no content, but some programs write the size of the other file there, and some the file itself.
     assert check_tar(join(header(b"link", '1', b"2000", 0), next)) == .Good
@@ -224,6 +227,8 @@ test "what a tar lost is found" {
         let tar = fixture("ustar.tar")?
         assert check_tar(patch(tar, 9 * BLOCK + 3, b"?")) == damaged_because("the data after letters/first.txt is damaged")
         assert check_tar(patch(tar, 0, b"?")) == damaged_because("the start of the file is damaged")
+        // Right behind the checksum.
+        assert check_tar(patch(tar, 154, b"?")) == damaged_because("the start of the file is damaged")
         // A lost block of the disk that takes a header with it.
         assert check_tar(patch(tar, 8 * BLOCK, zeros(3 * BLOCK))) == damaged_because("a part in the middle of the file is only zeros")
         assert check_tar(tar[..4000]) == damaged_because("the end of the file is missing")

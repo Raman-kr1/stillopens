@@ -196,6 +196,8 @@ priv fn one_bit_wrong(e: Entry, local: [u8], behind: [u8]) -> bool {
     if u16_at(local, 26) == e.name.len() { wrong += wrong_bits(local[30..30 + e.name.len()], e.name) }
     // For empty files and folders, programs have many habits.
     if e.plain == 0 { return wrong == 1 }
+    // The data turned out to be neither locked nor patched.
+    wrong += ((u16_at(local, 6) | u16_at(list, 8)) & 0x61).popcount()
     wrong += wrong_bits(local[8..10], list[10..12])
     if (u16_at(local, 6) | u16_at(list, 8)) & 8 == 0 {
         for i in 0..3u64 {
@@ -246,7 +248,8 @@ priv fn check_files(data: [u8], mut list: List, mut t: Tally) {
 priv fn some_of(n: u64, all: u64, one: str, many: str) -> str { "${n} of ${all} files inside ${if n == 1 { one.clone() } else { many.clone() }}" }
 
 pub fn check_zip(data: [u8]) -> stillopens.Verdict {
-    let t = Tally { budget: data.len(), d: new_decoder() }
+    // Twice the size of the file, so that one damaged size which reaches over other files doesn't end the check.
+    let t = Tally { budget: data.len().saturating_mul(2), d: new_decoder() }
     let rest = data
     while true {
         let list = match find_list(rest) {
