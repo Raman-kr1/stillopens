@@ -101,6 +101,17 @@ test "what a photo with other damage says" {
     }
 }
 
+test "a lost block that has the right length by chance" {
+    // Grey, 192 by 8 pixels, with the common code tables. 573 bytes of zeros are exactly 24 blocks.
+    let photo: Vec<u8> = []
+    photo.push_bytes(b"\xff\xd8\xff\xdb\x00\x43\x00")
+    photo.push_bytes([1u8; 64])
+    photo.push_bytes(b"\xff\xc0\x00\x0b\x08\x00\x08\x00\xc0\x01\x00\x11\x00\xff\xda\x00\x08\x01\x00\x00\x00\x3f\x00")
+    photo.push_bytes([0u8; 573])
+    photo.push_bytes(b"\xff\xd9")
+    assert check(photo) == damaged("part of the picture data is only zeros")
+}
+
 test "bytes behind the end mark don't matter" {
     // Phones add a film, a second picture or notes of their own.
     provide { std.sys.Host } {

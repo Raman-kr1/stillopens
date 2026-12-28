@@ -75,6 +75,9 @@ priv fn Codes.find(codes: view Codes, buf: u64) -> u32 {
     if found != 0 { found } else { codes.find_long(buf) }
 }
 
+/// Do zeros in the data stand for a number that isn't zero?
+pub fn Codes.reads_zeros_as_number(codes: view Codes) -> bool { ((codes.find(0) >> 16) & 15) != 0 }
+
 /// The next bits of the data, the first one on top of `buf`. Where the data ends (at a marker or the end
 /// of the file) zeros follow, and `fake` counts them.
 @derive(Copy)

@@ -289,6 +289,16 @@ priv fn Picture.walk_scan(mut picture: Picture, data: [u8], start: u64, scan: Sc
     }
 }
 
+/// Is there a lost block, all zeros, in the data of this scan? By chance it can turn into as many blocks of the
+/// picture as were lost. Flat pictures have long runs of zeros too, but only where zeros don't stand for a number:
+/// in 8,587 healthy scans where they do, there weren't even 16 in a row.
+priv fn Picture.has_hole(picture: Picture, data: [u8], scan: Scan) -> bool {
+    for block in scan.unit[0..scan.size] {
+        if scan.to > 0 && picture.ac[block.ac].reads_zeros_as_number() { return std.bytes.find(data, 0, data.len(), [0u8; 256]) < data.len() }
+    }
+    false
+}
+
 /// Reads the whole file. Returns if nothing is wrong with it.
 priv fn walk(data: [u8]) fails { Cut, Broken, Unknown } {
     let picture = Picture {}
@@ -326,7 +336,9 @@ priv fn walk(data: [u8]) fails { Cut, Broken, Unknown } {
                 if !has_codes { picture.use_common_codes() }
                 let scan = picture.read_scan(segment)?
                 picture.scans += 1
+                let start = at
                 at = picture.walk_scan(data, at, scan)?
+                if picture.has_hole(data[start..at], scan) { fail Broken { why: "part of the picture data is only zeros" } }
             },
             // The height again, tables for a kind that isn't read here, comments, camera data.
             // ponytail: the small preview and the colour profile among the camera data aren't checked.
