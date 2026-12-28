@@ -7,7 +7,7 @@ priv enum Unpacked {
     Fine,
     /// The checksum fits. The data takes this many bytes.
     Checked { used: u64 },
-    /// All of it unpacks, but the checksum behind it is another one.
+    /// It unpacks, but stops early, or the checksum behind it is another one.
     Wrong,
     Broken,
     TooBig,
@@ -57,7 +57,7 @@ priv fn inflate(data: [u8], mut tables: std.compress.deflate.InflateScratch, mut
         .Ok(read) => 2 + read.consumed,
         .Err(.OutputTooLarge) => return .TooBig,
         // Some writers push the last block out but never say that it was the last.
-        .Err(.Truncated) => return if std.bytes.ends_with(std.bytes.trim_ascii_end(data), b"\x00\x00\xff\xff") { .Fine } else { .Broken },
+        .Err(.Truncated) => return if std.bytes.ends_with(std.bytes.trim_ascii_end(data), b"\x00\x00\xff\xff") { .Fine } else { broken_or_wrong(data) },
         .Err(_) => return .Broken,
     }
     let sum = std.compress.deflate.adler32(out)
@@ -69,10 +69,11 @@ priv fn inflate(data: [u8], mut tables: std.compress.deflate.InflateScratch, mut
     if std.bytes.starts_with(whole, std.bytes.trim_ascii_end(tail)) { return .Fine }
     // More than a checksum and a line end left over: the data ends at the wrong place.
     if tail.len() > 8 { return .Broken }
-    if tail.len() >= 4 && std.bytes.load_u32_be(tail, 0) == 0 && !std.bytes.ends_with(data[..used], ZEROS) { return .Fine }
-    // Packed data with a long run of zeros is rare. If its checksum is wrong too, a block is lost.
-    if std.bytes.find(data, 0, used, ZEROS) < used { .Broken } else { .Wrong }
+    if tail.len() >= 4 && std.bytes.load_u32_be(tail, 0) == 0 && !std.bytes.ends_with(data[..used], ZEROS) { .Fine } else { broken_or_wrong(data) }
 }
+
+/// Packed data with a long run of zeros is rare. If something else is wrong too, a block is lost.
+priv fn broken_or_wrong(data: [u8]) -> Unpacked { if std.bytes.find(data, 0, data.len(), ZEROS) < data.len() { .Broken } else { .Wrong } }
 
 /// Unpacks data that is written as text, five letters for four bytes. False: a letter that can't be there.
 priv fn from_ascii85(data: [u8], mut out: Vec<u8>) -> bool {
@@ -112,5 +113,5 @@ priv fn is_garbage(text: [u8]) -> bool {
     if text.len() > 1 && (text[0] == 0 || text[0] > 253 || text[1] == 0) { return false }
     let odd: u64 = 0
     for c in text { if c < 9 && c > 0 || c > 13 && c < ' ' { odd += 1 } }
-    odd >= 32
+    odd >= MANY
 }

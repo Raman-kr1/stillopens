@@ -138,7 +138,7 @@ test "a table that is wrong but not needed is fine" {
     }
 }
 
-test "a bad checksum counts, unless the writer never gets it right" {
+test "a bad checksum or an early end counts, unless the writer never gets it right" {
     let good = zlib(b"The checksum is the last four bytes.")
     let text = good.view_of()[..good.len() - 4]
     let sum = good.view_of()[good.len() - 4..]
@@ -146,11 +146,14 @@ test "a bad checksum counts, unless the writer never gets it right" {
     // Missing, cut short, zeros, back to front.
     let tails: [[u8]] = [[], [sum[0]], [0, 0, 0, 0], [sum[3], sum[2], sum[1], sum[0]]]
     for tail in tails { assert check(packed(join(text, tail))) == .Good }
-    let wrong = join(text, b"1234")
-    assert check(packed(wrong)) == damaged("1 of 2 parts is damaged")
-    // Now the healthy part gets a wrong one too.
     let first = zlib(b"Nothing is wrong here.")
-    assert check(swap(packed(wrong), first, join(first.view_of()[..first.len() - 4], b"1234"))) == .Good
+    for cut in [4u64, 6] {
+        let end: [u8] = if cut == 4 { b"1234" } else { [] }
+        let wrong = packed(join(good.view_of()[..good.len() - cut], end))
+        assert check(wrong) == damaged("1 of 2 parts is damaged")
+        // Now the healthy part gets the same mistake.
+        assert check(swap(wrong, first, join(first.view_of()[..first.len() - cut], end))) == .Good
+    }
 }
 
 test "sloppy packed parts are fine" {
@@ -184,7 +187,9 @@ test "sloppy text is fine" {
     for end in ["", "%EOF", "%%EOF\n\0\0\0 anything"] {
         provide { std.sys.Host } { assert check(swap(fixture("plain")?, b"%%EOF\n", std.bytes.of_str(end))) == .Good }
     }
-    assert check(swap(data, b"/Size 3", b"/Size 3 /Encrypt null")) == .Good
+    // Bytes where letters for them should be.
+    let trailer = join(join(b"/Size 3 /ID [<", [0x9eu8; 16]), b">]")
+    for new in [b"/Size 3 /Encrypt null".to_vec(), trailer] { assert check(swap(data, b"/Size 3", new)) == .Good }
 }
 
 test "a description that isn't packed can have two bytes for each letter, and room at its end" {
@@ -207,7 +212,7 @@ test "the reason says what is damaged" {
     assert check(pdf("/Type /XRef /Filter /FlateDecode", cut)) == damaged("1 of 2 parts is damaged")
     assert check(pdf("/Filter [/A85 /Fl]", b"Gao-pat+u5bu7.a<[^PA")) == damaged("1 of 2 parts is damaged")
     assert check(pdf("/Filter /A85", b"\x01")) == damaged("1 of 2 parts is damaged")
-    assert check(pdf("\x01\x02", b"")) == damaged("1 of 2 parts is damaged")
+    assert check(swap(pdf("/Kind 5", b""), b"5", [1u8; 32])) == damaged("1 of 2 parts is damaged")
     assert judge(b"%PDF-1.7", Walk { has_end: true, has_start: true, too_big: true }) == .Unchecked { why: "too big to unpack here" }
 }
 

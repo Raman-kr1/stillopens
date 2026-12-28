@@ -23,16 +23,16 @@ priv struct Walk {
     promised: Vec<Place> = [],
     /// Places where the file says that a table of contents starts.
     links: Vec<u64> = [],
-    /// Objects with bytes that no writer puts there.
+    /// Objects that lost a block of their text.
     garbled: u64 = 0,
     /// Streams that don't unpack.
     broken: Tally = Tally {},
-    /// Streams that unpack, but not to what their checksum says; and those where it fits.
+    /// Streams that unpack, but stop early or don't fit their checksum; and those that fit.
     wrong: Tally = Tally {},
     right: u64 = 0,
     /// Packed tables of contents that don't unpack. They are never locked.
     broken_tables: u64 = 0,
-    /// A table of contents holds bytes that can't be there.
+    /// A table of contents lost a block.
     table_garbled: bool = false,
     locked: bool = false,
     too_big: bool = false,
@@ -67,9 +67,12 @@ priv struct Head {
     /// Where reading goes on.
     at: u64,
     has_stream: bool = false,
-    /// Holds bytes that no writer puts there.
+    has_text: bool = false,
+    /// Bytes that no writer puts there.
+    odd: u64 = 0,
+    /// So many of them, or so many zeros, that a block is lost.
     garbled: bool = false,
-    /// Holds something unreadable that can be the rest of a badly written text.
+    /// Holds something unreadable that can be only sloppy.
     unclear: bool = false,
     length: Option<u64> = .None,
     filters: Vec<Filter> = [],
@@ -84,6 +87,9 @@ priv struct Head {
 /// A lost disk block or a copy that stopped leaves long runs of zeros; a writer never does, though
 /// one zero counts as a space.
 priv const ZEROS: [u8; 64] = [0u8; 64]
+
+/// Fewer bytes that can't be there than this are sloppy writing, more are a lost block.
+priv const MANY: u64 = 32
 
 @inline
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12 || c == 0 }
@@ -103,10 +109,21 @@ priv fn word_end(data: [u8], from: u64) -> u64 {
     i
 }
 
-/// Whether a word holds bytes that no writer puts there. A name may hold letters that aren't English.
-priv fn is_odd(word: [u8], is_name: bool) -> bool {
-    for c in word { if c < ' ' || c == 127 || (c > 127 && !is_name) { return true } }
-    false
+/// Counts the bytes that no writer puts into a word. A name may hold letters that aren't English.
+priv fn count_odd(word: [u8], is_name: bool) -> u64 {
+    let odd: u64 = 0
+    for c in word { if c < ' ' || c == 127 || (c > 127 && !is_name) { odd += 1 } }
+    odd
+}
+
+priv fn note_word(word: [u8], is_name: bool, mut head: Head) {
+    let odd = count_odd(word, is_name)
+    if odd == 0 { return }
+    head.unclear = true
+    // Behind a text, this can be the rest of it when a bracket inside wasn't marked.
+    if head.has_text { return }
+    head.odd += odd
+    if head.odd >= MANY { head.garbled = true }
 }
 
 /// The end of the comment that starts at `from`: the end of its line, or a lost block.
@@ -190,7 +207,6 @@ priv fn read_head(data: [u8], from: u64, only_dictionary: bool, mut next: Next) 
     // Directly inside the outer dictionary, names and values take turns.
     let key: Key = .Other
     let wants_key = true
-    let has_text = false
     let zeros: u64 = 0
     while head.at < data.len() {
         let c = data[head.at]
@@ -221,7 +237,7 @@ priv fn read_head(data: [u8], from: u64, only_dictionary: bool, mut next: Next) 
             continue
         }
         if c == '(' {
-            has_text = true
+            head.has_text = true
             wants_key = true
             if next.endobj < head.at { next.endobj = std.bytes.find(data, head.at, data.len(), b"endobj") }
             // Without an end, a bracket inside the text wasn't marked: that alone is only sloppy.
@@ -236,7 +252,7 @@ priv fn read_head(data: [u8], from: u64, only_dictionary: bool, mut next: Next) 
         if c == '/' {
             let end = word_end(data, head.at + 1)
             let name = data[head.at + 1..end]
-            if is_odd(name, true) { if has_text { head.unclear = true } else { head.garbled = true } }
+            note_word(name, true, mut head)
             head.at = end
             if deep == 1 && wants_key {
                 key = key_of(name)
@@ -266,8 +282,7 @@ priv fn read_head(data: [u8], from: u64, only_dictionary: bool, mut next: Next) 
         if word.eq(b"stream") { head.at = end; head.has_stream = true; return head }
         if word.eq(b"endstream") || word.eq(b"xref") || word.eq(b"trailer") || word.eq(b"startxref") { return head }
         if word.eq(b"obj") && header_start(data, from, head.at) is .Some(start) { head.at = start; return head }
-        // Behind a text, odd bytes can be the rest of it when a bracket inside wasn't marked.
-        if is_odd(word, false) { if has_text { head.unclear = true } else { head.garbled = true } }
+        note_word(word, false, mut head)
         head.at = end
         if deep != 1 { continue }
         if wants_key {
@@ -294,6 +309,7 @@ priv fn walk(data: [u8]) -> Walk {
     let at: u64 = 0
     let hole: Option<u64> = .None
     let in_table = false
+    let odd: u64 = 0
     // The number behind the last `startxref`, and where that number ends.
     let last = Place { id: 0, at: 0 }
     while at < data.len() {
@@ -315,7 +331,8 @@ priv fn walk(data: [u8]) -> Walk {
         let is_dictionary = is_trailer || std.bytes.starts_with(data[at..], b"<<")
         if object is .None && !is_table && !is_dictionary && !is_start && !word.eq(b"endobj") && !word.eq(b"endstream") {
             if hole is .None { hole = .Some(at) }
-            if in_table && (is_odd(word, false) || std.bytes.starts_with(data[at..], ZEROS)) { w.table_garbled = true }
+            odd += count_odd(word, false)
+            if in_table && (odd >= MANY || std.bytes.starts_with(data[at..], ZEROS)) { w.table_garbled = true }
             at = if word.eq(b"stream") { stream_end(data, end, mut next).0 } else { std.num.max(end, at + 1) }
             continue
         }
@@ -324,6 +341,7 @@ priv fn walk(data: [u8]) -> Walk {
         if hole is .Some(from) && from < hole_end { w.holes.push(Span { from, to: hole_end }) }
         hole = .None
         in_table = is_table
+        odd = 0
         if object is .Some(_) || is_table || is_trailer { w.has_end = false; last = Place { id: 0, at: 0 } }
         if object is .Some(start) { at = read_object(data, start, end, mut w, mut next, mut room); continue }
         at = end
