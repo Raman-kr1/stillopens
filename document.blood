@@ -2,8 +2,9 @@
 namespace stillopens.document
 
 /// Damage is only what the bytes prove: PDF readers forgive sloppy writers, and so does this check.
-pub fn check(data: [u8]) -> stillopens.Verdict {
-    let w = walk(data)
+pub fn check(data: [u8]) -> stillopens.Verdict { judge(data, walk(data)) }
+
+priv fn judge(data: [u8], w: Walk) -> stillopens.Verdict {
     if !w.has_end {
         let zeros = data.len()
         while zeros > 0 && data[zeros - 1] == 0 { zeros -= 1 }

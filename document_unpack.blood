@@ -21,9 +21,8 @@ priv fn new_room() -> Room { Room { tables: std.compress.deflate.InflateScratch.
 /// Undoes the filters that can be checked. Nothing is known about the others, so they are fine.
 priv fn unpack(packed: [u8], filters: [Filter], mut room: Room) -> Unpacked {
     // Some writers put one line end too many in front of the data; none of these filters starts so.
-    let from: u64 = 0
-    while from < packed.len() && is_space(packed[from]) { from += 1 }
-    let data = packed[from..]
+    let data = std.bytes.trim_ascii_start(packed)
+    let from = packed.len() - data.len()
     if filters.len() == 0 || data.len() == 0 { return .Fine }
     let then: Filter = if filters.len() > 1 { filters[1] } else { .Other }
     match filters[0] {
@@ -68,9 +67,11 @@ priv fn inflate(data: [u8], mut tables: std.compress.deflate.InflateScratch, mut
     // ... leave it out, cut it short, or write zeros.
     let whole: [u8; 4] = [(sum >> 24).to_u8(), (sum >> 16).to_u8(), (sum >> 8).to_u8(), sum.to_u8()]
     if std.bytes.starts_with(whole, std.bytes.trim_ascii_end(tail)) { return .Fine }
-    if tail.len() >= 4 && std.bytes.load_u32_be(tail, 0) == 0 { return .Fine }
     // More than a checksum and a line end left over: the data ends at the wrong place.
-    if tail.len() > 8 { .Broken } else { .Wrong }
+    if tail.len() > 8 { return .Broken }
+    if tail.len() >= 4 && std.bytes.load_u32_be(tail, 0) == 0 && !std.bytes.ends_with(data[..used], ZEROS) { return .Fine }
+    // Packed data with a long run of zeros is rare. If its checksum is wrong too, a block is lost.
+    if std.bytes.find(data, 0, used, ZEROS) < used { .Broken } else { .Wrong }
 }
 
 /// Unpacks data that is written as text, five letters for four bytes. False: a letter that can't be there.
@@ -101,7 +102,13 @@ priv fn from_ascii85(data: [u8], mut out: Vec<u8>) -> bool {
 /// Whether a text that isn't packed holds a lost disk block: zeros, or bytes that no text has. A few of
 /// those are only sloppy, and a text with two bytes for each letter is full of them.
 priv fn is_garbage(text: [u8]) -> bool {
-    if std.bytes.find(text, 0, text.len(), ZEROS) < text.len() { return true }
+    let zeros = std.bytes.find(text, 0, text.len(), ZEROS)
+    if zeros < text.len() {
+        let rest = zeros
+        while rest < text.len() && is_space(text[rest]) { rest += 1 }
+        // Free room behind the last line is normal, though it should be spaces.
+        return !std.bytes.ends_with(std.bytes.trim_ascii_end(text[..zeros]), b">") || (rest < text.len() && !std.bytes.starts_with(text[rest..], b"<?xpacket end"))
+    }
     if text.len() > 1 && (text[0] == 0 || text[0] > 253 || text[1] == 0) { return false }
     let odd: u64 = 0
     for c in text { if c < 9 && c > 0 || c > 13 && c < ' ' { odd += 1 } }

@@ -1,11 +1,12 @@
 /// Compares the file's own tables of contents with what is really there.
 namespace stillopens.document
 
-/// Whether nothing readable stands at `at`.
+/// Whether nothing readable stands at `place`, or behind the spaces there.
 priv fn in_hole(data: [u8], w: Walk, place: u64) -> bool {
-    let at = skip_spaces(data, std.num.min(place, data.len()))
-    let i = w.holes.view_of().partition_point { h => h.from <= at }
-    i > 0 && at < w.holes[i - 1].to
+    let from = std.num.min(place, data.len())
+    let to = skip_spaces(data, from)
+    let i = w.holes.view_of().partition_point { h => h.from <= to }
+    i > 0 && from < w.holes[i - 1].to
 }
 
 /// Whether a table of contents starts at `place`.
@@ -18,8 +19,8 @@ priv fn has_table_at(data: [u8], w: Walk, place: u64) -> bool {
 /// Whether a table of contents should start where nothing readable is left. One that is merely
 /// somewhere else is fine: every reader looks for the objects itself then.
 priv fn has_lost_table(data: [u8], w: Walk) -> bool {
-    for place in w.links { if in_hole(data, w, place) { return true } }
-    false
+    for place in w.links { if in_hole(data, w, place) && !has_table_at(data, w, place) { return true } }
+    !w.has_start && !w.holes.is_empty()
 }
 
 /// Counts the objects that a table promises, whose place holds nothing readable, and that stand nowhere
