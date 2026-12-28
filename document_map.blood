@@ -1,0 +1,129 @@
+/// Compares the file's own tables of contents with what is really there.
+namespace stillopens.document
+
+/// Whether nothing readable stands at `at`.
+priv fn in_hole(data: [u8], w: Walk, place: u64) -> bool {
+    let at = skip_spaces(data, std.num.min(place, data.len()))
+    let i = w.holes.view_of().partition_point { h => h.from <= at }
+    i > 0 && at < w.holes[i - 1].to
+}
+
+/// Whether a table of contents starts at `place`.
+priv fn has_table_at(data: [u8], w: Walk, place: u64) -> bool {
+    let at = skip_spaces(data, std.num.min(place, data.len()))
+    let i = w.objects.view_of().partition_point { o => o.at < at }
+    std.bytes.starts_with(data[at..], b"xref") || (i < w.objects.len() && w.objects[i].at == at)
+}
+
+/// Whether a table of contents should start where nothing readable is left. One that is merely
+/// somewhere else is fine: every reader looks for the objects itself then.
+priv fn has_lost_table(data: [u8], w: Walk) -> bool {
+    for place in w.links { if in_hole(data, w, place) { return true } }
+    false
+}
+
+/// Counts the objects that a table promises, whose place holds nothing readable, and that stand nowhere
+/// else either. A place that holds something readable proves nothing: some writers list objects that
+/// never existed.
+priv fn count_lost(data: [u8], w: Walk) -> u64 {
+    if w.holes.is_empty() { return 0 }
+    let there: Vec<u64> = []
+    for o in w.objects { there.push(o.id) }
+    there.sort_u64()
+    let lost: Vec<u64> = []
+    for p in w.promised { if in_hole(data, w, p.at) && (try there.binary_search(p.id)) is .Err(_) { lost.push(p.id) } }
+    lost.sort_u64()
+    lost.dedup()
+    lost.len()
+}
+
+priv fn promise(data: [u8], id: u64, at: u64, mut w: Walk) {
+    // Zero is what many writers put for an object that isn't there. And no object is shorter than
+    // 8 bytes, so a longer list is nonsense.
+    if at > 0 && at < data.len() && w.promised.len() < data.len() / 8 { w.promised.push(Place { id, at }) }
+}
+
+/// Reads a table written as text: `0 3`, then three rows like `0000000017 00000 n`. Says where it ends.
+priv fn read_rows(data: [u8], from: u64, mut w: Walk) -> u64 {
+    let end = from
+    let id: u64 = 0
+    // The first of the last two numbers.
+    let first: u64 = 0
+    let have: u64 = 0
+    while true {
+        let at = end
+        while at < data.len() && data[at] != 0 && is_space(data[at]) { at += 1 }
+        end = word_end(data, at)
+        let word = data[at..end]
+        if number(word) is .Some(n) {
+            // Three numbers in a row: the first two said where these rows start, and how many they are.
+            if have == 2 { id = first; have = 0 }
+            if have == 0 { first = n }
+            have += 1
+            continue
+        }
+        if !word.eq(b"n") && !word.eq(b"f") { return at }
+        if have == 2 && word.eq(b"n") { promise(data, id, first, mut w) }
+        id += 1
+        have = 0
+    }
+    end
+}
+
+/// The numbers behind `key`, alone or in square brackets.
+priv fn numbers_of(dictionary: [u8], key: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = std.bytes.find(dictionary, 0, dictionary.len(), key) + key.len()
+    while at < dictionary.len() {
+        let end = word_end(dictionary, at)
+        if number(dictionary[at..end]) is .Some(n) { found.push(n); at = end }
+        else if is_space(dictionary[at]) || (dictionary[at] == '[' && found.is_empty()) { at += 1 }
+        else { return found }
+    }
+    found
+}
+
+/// Reads a table that is packed in a stream: rows of three numbers with a fixed width each.
+priv fn read_packed_rows(data: [u8], dictionary: [u8], mut rows: Vec<u8>, mut w: Walk) {
+    let widths = numbers_of(dictionary, b"/W")
+    if widths.len() != 3 || widths[0] > 8 || widths[1] > 8 || widths[2] > 8 { return }
+    let width = widths[0] + widths[1] + widths[2]
+    if width == 0 { return }
+    let predictor = numbers_of(dictionary, b"/Predictor")
+    if predictor.len() > 0 && predictor[0] > 1 { undo_predictor(mut rows, width) }
+    let ranges = numbers_of(dictionary, b"/Index")
+    if ranges.len() < 2 { ranges = [0, std.u64.MAX] }
+    let at: u64 = 0
+    for r in 0..ranges.len() / 2 {
+        for i in 0..ranges[2 * r + 1] {
+            if rows.len() - at < width { return }
+            // Kind 1 is an object at a place in the file. A table without kinds has only those.
+            let kind = if widths[0] == 0 { 1 } else { big_endian(rows.view_of()[at..at + widths[0]]) }
+            if kind == 1 { promise(data, ranges[2 * r] + i, big_endian(rows.view_of()[at + widths[0]..at + widths[0] + widths[1]]), mut w) }
+            at += width
+        }
+    }
+}
+
+priv fn big_endian(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    n
+}
+
+/// Undoes the PNG filters in place: every row has one byte in front that names its filter.
+/// ponytail: only "same as left" and "same as above", which is all that writers use here; the table ends at any other row.
+priv fn undo_predictor(mut rows: Vec<u8>, width: u64) {
+    let count = rows.len() / (width + 1)
+    let done: u64 = 0
+    while done < count && rows[done * (width + 1)] <= 2 {
+        let kind = rows[done * (width + 1)]
+        for i in 0..width {
+            let to = done * width + i
+            let base: u8 = if kind == 1 && i > 0 { rows[to - 1] } else if kind == 2 && done > 0 { rows[to - width] } else { 0 }
+            rows[to] = (rows[done * (width + 1) + 1 + i].to_u64() + base.to_u64()).to_u8()
+        }
+        done += 1
+    }
+    rows.truncate(done * width)
+}
