@@ -1,0 +1,16 @@
+namespace stillopens
+
+/// What checking one file found out.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// Every part that can be checked was read and is fine.
+    Good,
+    /// The bytes themselves prove that something is broken or missing. `why` is one short phrase in
+    /// plain words, for people.
+    Damaged { why: str },
+    /// Nobody can tell from here: a password, a feature we can't read, too big. Never a sign of damage.
+    Unchecked { why: str },
+}
+
+/// The most memory one check may use for unpacked data.
+pub const MAX_UNPACKED: u64 = 1_073_741_824

@@ -1,0 +1,5 @@
+namespace stillopens.picture
+
+pub fn check_png(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+pub fn check_gif(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+pub fn check_webp(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }

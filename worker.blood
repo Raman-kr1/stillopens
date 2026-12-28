@@ -1,0 +1,27 @@
+namespace stillopens
+
+priv fn map_or_empty(path: str) -> std.ReadMap needs { std.sys.Fs } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+/// Checks one file and says so on one line: `kind TAB letter TAB why`. The letter is `G`ood,
+/// `D`amaged, `U`nchecked, `S`kipped (not a type we know) or `E`rror (can't be read).
+pub fn check_path(path: str) -> str needs { std.sys.Fs } {
+    let map: std.ReadMap = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => return "-\tE\t${e.kind}" }
+    defer { let _ = try map.close() }
+    let data: [u8] = map.view_of()
+    let .Some(kind) = kind_of(data) else { return "-\tS\t" }
+    let wal: std.ReadMap = if kind == .Sqlite { map_or_empty("$path-wal") } else { std.ReadMap.empty() }
+    defer { let _ = try wal.close() }
+    match check(kind, data, wal.view_of()) {
+        .Good => "$kind\tG\t",
+        .Damaged { why } => "$kind\tD\t$why",
+        .Unchecked { why } => "$kind\tU\t$why",
+    }
+}
+
+/// Reads one path per line from standard input and answers each with one line.
+pub fn work() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
+    let paths = std.io.StdinLineReader.new(std.io.Options.default())
+    while paths.next_line()? is .Some(path) { std.sys.Stdio.write_out("${check_path(path)}\n")? }
+}

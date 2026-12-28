@@ -1,0 +1,40 @@
+namespace stillopens
+
+/// The file types this program can check.
+@derive(Copy, Eq, Show)
+pub enum Kind { Jpeg, Png, Gif, Webp, Zip, Pdf, Flac, Sqlite, Gzip, Xz, Zstd, Tar }
+
+/// Recognises a file by its first bytes; the file name plays no part.
+pub fn kind_of(data: [u8]) -> Option<Kind> {
+    if std.bytes.starts_with(data, b"\xff\xd8\xff") { return .Some(.Jpeg) }
+    if std.bytes.starts_with(data, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
+    if std.bytes.starts_with(data, b"GIF87a") || std.bytes.starts_with(data, b"GIF89a") { return .Some(.Gif) }
+    if std.bytes.starts_with(data, b"RIFF") && data.len() >= 12 && std.bytes.eq(data[8..12], b"WEBP") { return .Some(.Webp) }
+    if std.bytes.starts_with(data, b"PK\x03\x04") || std.bytes.starts_with(data, b"PK\x05\x06") { return .Some(.Zip) }
+    if std.bytes.starts_with(data, b"%PDF-") { return .Some(.Pdf) }
+    if std.bytes.starts_with(data, b"fLaC") { return .Some(.Flac) }
+    if std.bytes.starts_with(data, b"SQLite format 3\x00") { return .Some(.Sqlite) }
+    if std.bytes.starts_with(data, b"\x1f\x8b") { return .Some(.Gzip) }
+    if std.bytes.starts_with(data, b"\xfd7zXZ\x00") { return .Some(.Xz) }
+    if std.bytes.starts_with(data, b"\x28\xb5\x2f\xfd") { return .Some(.Zstd) }
+    if data.len() >= 262 && std.bytes.eq(data[257..262], b"ustar") { return .Some(.Tar) }
+    .None
+}
+
+/// Reads all of `data` as a `kind` file. `wal` is the content of a database's `-wal` file, or empty.
+pub fn check(kind: Kind, data: [u8], wal: [u8]) -> Verdict {
+    match kind {
+        .Jpeg => stillopens.photo.check(data),
+        .Png => stillopens.picture.check_png(data),
+        .Gif => stillopens.picture.check_gif(data),
+        .Webp => stillopens.picture.check_webp(data),
+        .Flac => stillopens.sound.check(data),
+        .Zip => stillopens.archive.check_zip(data),
+        .Gzip => stillopens.archive.check_gzip(data),
+        .Xz => stillopens.archive.check_xz(data),
+        .Zstd => stillopens.archive.check_zstd(data),
+        .Tar => stillopens.archive.check_tar(data),
+        .Pdf => stillopens.document.check(data),
+        .Sqlite => stillopens.database.check(data, wal),
+    }
+}

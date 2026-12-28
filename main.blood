@@ -1,0 +1,11 @@
+/// `stillopens`: reads every file in a folder and lists the ones that are damaged.
+namespace stillopens
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { work()?; 0 } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("stillopens: $kind"); 2 },
+            std.io.TooLong { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("stillopens: bad path in the list"); 2 },
+        }
+    }
+}
