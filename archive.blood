@@ -1,7 +1,94 @@
+/// Checks archives and packed files. Everything is unpacked in small steps and thrown away again, so even a
+/// huge file needs little memory. Only xz files must fit into memory.
 namespace stillopens.archive
 
-pub fn check_zip(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
-pub fn check_gzip(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
-pub fn check_xz(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
-pub fn check_zstd(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
-pub fn check_tar(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+/// Packed bytes handed over at a time, and the most unpacked bytes taken back at a time.
+priv const STEP: u64 = 262_144
+
+priv const NOT_READABLE: str = "uses a compression this tool can't read"
+priv const TOO_BIG: str = "too big to unpack here"
+
+priv fn is_zero(data: [u8]) -> bool { std.bytes.count_byte(data, 0) == data.len() }
+
+/// What to say about a file whose end is unreadable: some copies that stop leave a row of zeros behind.
+priv fn damaged(data: [u8], why: str) -> stillopens.Verdict {
+    let zeros = data.len() >= 512 && is_zero(data[data.len() - 512..])
+    .Damaged { why: if zeros { "the rest of the file is only zeros" } else { why.clone() } }
+}
+
+/// A file name from an archive for one line of text: no control characters, and only the end of a long one.
+priv fn readable(name: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(name)
+    let from = if text.len() > 32 { text.floor_char_boundary(text.len() - 29) } else { 0 }
+    let out: str = if from > 0 { "..." } else { "" }
+    for c in text[from..].chars() { out.push_scalar(if c < 32 || (c >= 127 && c < 160) { '?' } else { c }) }
+    out
+}
+
+/// Reads any amount of data; how much a file holds is no reason to stop.
+priv fn new_decoder() -> std.compress.gzip.Decoder { std.compress.gzip.Decoder.with_options(.{ max_out: std.u64.MAX }) }
+
+/// Unpacks `packed`, which continues what `d` got before. `scratch` is only there to be reused.
+priv fn unpack(mut d: std.compress.gzip.Decoder, packed: [u8], mut scratch: Vec<u8>) fails { std.compress.gzip.Error } {
+    let at: u64 = 0
+    while at < packed.len() {
+        let end = at + std.num.min<u64>(packed.len() - at, STEP)
+        let chunk = packed[at..end]
+        while true {
+            scratch.clear()
+            let (_, made) = d.push_bounded(chunk, STEP, mut scratch)?
+            if made < STEP { break }
+            chunk = b""
+        }
+        at = end
+    }
+}
+
+pub fn check_gzip(data: [u8]) -> stillopens.Verdict {
+    // Two bytes are little proof that this is gzip at all. Without the third, it is something else.
+    if data.len() > 2 && data[2] != 8 { return .Unchecked { why: NOT_READABLE } }
+    let d = new_decoder()
+    let scratch: Vec<u8> = []
+    let end = try {
+        unpack(mut d, data, mut scratch)?
+        scratch.clear()
+        d.finish(mut scratch)?
+    }
+    match end {
+        .Ok(_) => .Good,
+        // Other bytes behind the end do no harm, `gzip` only warns about them.
+        .Err(.BadMagic) if d.members() > 0 => .Good,
+        .Err(.Truncated) => damaged(data, "the end of the file is missing"),
+        .Err(.OutputTooLarge) => .Unchecked { why: TOO_BIG },
+        .Err(_) => damaged(data, "the packed data is damaged"),
+    }
+}
+
+pub fn check_xz(data: [u8]) -> stillopens.Verdict {
+    let out: Vec<u8> = []
+    match try { xz.decompress_into(data, .{ max_out: stillopens.MAX_UNPACKED, max_dict: std.u64.MAX, max_blocks: std.u64.MAX }, mut out)? } {
+        // Other bytes behind the end do no harm.
+        .Ok(_) | .Err(.TrailingData) => .Good,
+        .Err(.Truncated) => damaged(data, "the end of the file is missing"),
+        .Err(.UnsupportedFilter) | .Err(.UnsupportedCheck) => .Unchecked { why: NOT_READABLE },
+        .Err(.OutputTooLarge) | .Err(.DictionaryTooLarge) | .Err(.TooManyBlocks) => .Unchecked { why: TOO_BIG },
+        .Err(_) => damaged(data, "the packed data is damaged"),
+    }
+}
+
+pub fn check_zstd(data: [u8]) -> stillopens.Verdict {
+    let d = std.compress.zstd.Decoder.with_options(.{ max_out: std.u64.MAX, max_window: stillopens.MAX_UNPACKED, reject_large_window: true })
+    let end = try {
+        let _ = d.drain_with(data, 0, { _ => })?
+        d.finish_with_reuse({ _ => })?
+    }
+    match end {
+        .Ok(_) => .Good,
+        // Other bytes behind the end do no harm.
+        .Err(.BadMagic) if d.frames() > 0 => .Good,
+        .Err(.Truncated) => damaged(data, "the end of the file is missing"),
+        .Err(.UnsupportedDict) | .Err(.DictMismatch) => .Unchecked { why: "needs a separate dictionary file to unpack" },
+        .Err(.WindowTooLarge) | .Err(.OutputTooLarge) => .Unchecked { why: TOO_BIG },
+        .Err(_) => damaged(data, "the packed data is damaged"),
+    }
+}

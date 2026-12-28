@@ -1,0 +1,101 @@
+/// Tar files. Only the header in front of each file has a checksum, so damage inside of a file stays unnoticed.
+namespace stillopens.archive
+
+priv const BLOCK: u64 = 512
+
+/// A number in a header: octal digits or, when the first bit is set, plain bytes.
+priv fn tar_number(field: [u8]) -> Option<u64> {
+    try {
+        if field[0] & 0x80 == 0 {
+            let digits = std.bytes.trim_ascii_start(field)
+            let at: u64 = 0
+            return .Some(if digits.len() == 0 || digits[0] == 0 { 0 } else { std.bytes.parse_u64(digits, 8, mut at)? })
+        }
+        let n = (field[0] & 0x7f).to_u64()
+        for b in field[1..] { n = n.checked_mul(256)?.checked_add(b.to_u64())? }
+        .Some(n)
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Whether the checksum fits. Some old programs added the bytes up as signed numbers.
+priv fn header_ok(block: [u8]) -> bool {
+    let .Some(want) = tar_number(block[148..156]) else { return false }
+    let sum: u64 = 8 * 32
+    let high: u64 = 0
+    for i in 0..BLOCK {
+        if i < 148 || i >= 156 { sum += block[i].to_u64(); high += (block[i] >> 7).to_u64() }
+    }
+    want == sum || want + 256 * high == sum
+}
+
+/// The size of the next file from an extended header, whose lines look like `17 size=12345678`.
+priv fn pax_size(lines: [u8]) -> Option<u64> {
+    let rest = lines
+    try {
+        while true {
+            let at: u64 = 0
+            let len = std.bytes.parse_u64(rest, 10, mut at)?
+            if len <= at || len > rest.len() { break }
+            if has(rest, at, b" size=") { at += 6; return .Some(std.bytes.parse_u64(rest, 10, mut at)?) }
+            rest = rest[len..]
+        }
+        .None
+    } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Whether a file could end here or the header of the next one could follow.
+priv fn between_files(data: [u8], at: u64) -> bool {
+    if data.len() - at < BLOCK { return true }
+    let block = data[at..at + BLOCK]
+    is_zero(block) || header_ok(block)
+}
+
+pub fn check_tar(data: [u8]) -> stillopens.Verdict {
+    let at: u64 = 0
+    let last: [u8] = b""
+    let next_size: Option<u64> = .None
+    // Whether the next header must follow, because the one before only describes it.
+    let open = false
+    while data.len() - at >= BLOCK {
+        let head = data[at..at + BLOCK]
+        if is_zero(head) {
+            let more = at
+            while data.len() - more >= BLOCK && is_zero(data[more..more + BLOCK]) { more += BLOCK }
+            let next = more
+            while data.len() - next >= BLOCK && !header_ok(data[next..next + BLOCK]) { next += BLOCK }
+            let ends = data.len() - next < BLOCK
+            // Several archives in a row are fine.
+            if !ends && next == more { at = next; continue }
+            // This is the end, but a lost piece of the disk looks the same. Most programs fill up their last
+            // 10240 bytes, so files behind any other number of zeros belong to this archive.
+            if !ends && more % 10_240 != 0 { return .Damaged { why: "a part in the middle of the file is only zeros" } }
+            // Nobody fills up more than 1 MB, or starts with it in the middle of a file.
+            if open || (more - at > 1_100_000 && at >= 4096 && is_zero(data[at - 4096..at])) { return .Damaged { why: "the rest of the file is only zeros" } }
+            return .Good
+        }
+        if !header_ok(head) {
+            return .Damaged { why: if last.len() == 0 { "the start of the file is damaged" } else { "the data after ${readable(last)} is damaged" } }
+        }
+        let kind = head[156]
+        let body = at + BLOCK
+        // Old sparse files have a list of their holes here, which isn't part of the size.
+        let list = if kind == 'S' { head[482] } else { 0 }
+        while list != 0 {
+            if data.len() - body < BLOCK { return .Damaged { why: "the end of the file is missing" } }
+            list = data[body + 504]
+            body += BLOCK
+        }
+        let .Some(size) = tar_number(head[124..136]) else { return .Unchecked { why: "a kind of tar file this tool can't read" } }
+        let about_next = kind == 'x' || kind == 'X' || kind == 'L' || kind == 'K'
+        if next_size is .Some(n) && !about_next { size = n }
+        // Links, devices and folders have no content, even if some programs write a size there.
+        if kind >= '1' && kind <= '6' && between_files(data, body) { size = 0 }
+        if size > data.len() - body { return .Damaged { why: "the end of the file is missing" } }
+        if kind == 'x' || kind == 'X' { next_size = pax_size(data[body..body + size]) } else if !about_next { next_size = .None }
+        if !about_next && kind != 'g' { last = head[..std.bytes.find_byte(head, 0, 100, 0)] }
+        open = about_next
+        at = body + size
+        at += std.num.min<u64>((BLOCK - size % BLOCK) % BLOCK, data.len() - at)
+    }
+    if open || !is_zero(data[at..]) { .Damaged { why: "the end of the file is missing" } } else { .Good }
+}

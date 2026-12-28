@@ -1,0 +1,236 @@
+namespace stillopens.archive
+
+// `blood test` runs in the package folder. How the files were made is in testdata/archive/make.sh.
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/archive/$name")? }
+
+priv const HEALTHY: [str; 10] = ["letters.zip", "streamed.zip", "zip64.zip", "numbers.gz", "numbers.xz", "blocks.xz", "numbers.zst", "ustar.tar", "gnu.tar", "pax.tar"]
+
+priv fn check(name: str, data: [u8]) -> stillopens.Verdict {
+    if name.ends_with(".zip") { return check_zip(data) }
+    if name.ends_with(".gz") { return check_gzip(data) }
+    if name.ends_with(".xz") { return check_xz(data) }
+    if name.ends_with(".zst") { return check_zstd(data) }
+    check_tar(data)
+}
+
+priv fn damaged_because(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+priv fn unchecked_because(why: str) -> stillopens.Verdict { .Unchecked { why: why.clone() } }
+
+priv fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+/// `data` with other bytes from `at` on.
+priv fn patch(data: [u8], at: u64, bytes: [u8]) -> Vec<u8> { join(join(data[..at], bytes), data[at + bytes.len()..]) }
+
+priv fn zeros(n: u64) -> Vec<u8> { std.Vec.zeroed_u8(n) }
+
+/// Where the end record of a ZIP starts.
+priv fn end_of(zip: [u8]) -> u64 { std.bytes.rfind(zip, b"PK\x05\x06") ?? 0 }
+
+test "healthy archives are good" {
+    provide { std.sys.Host } {
+        for name in HEALTHY { assert check(name, fixture(name)?) == .Good }
+    }
+}
+
+test "an archive that stops early is never good" {
+    provide { std.sys.Host } {
+        for name in HEALTHY {
+            let data = fixture(name)?
+            for n in 0..data.len() {
+                // A tar is complete after every file, even without the zeros that fill up the block or close the archive.
+                let next = (n + BLOCK - 1) / BLOCK * BLOCK
+                if name.ends_with(".tar") && is_zero(data[n..next]) && between_files(data, next) { continue }
+                if check(name, data[..n]) == .Good { std.test.fail_msg("$name is good after $n of ${data.len()} bytes") }
+            }
+        }
+    }
+}
+
+/// How many of the bytes from `from` to `to` can change without being noticed.
+priv fn unnoticed(name: str, from: u64, to: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = fixture(name)?
+    let n: u64 = 0
+    for at in from..to {
+        let bit = 1 << (at % 8).to_u8()
+        data[at] ^= bit
+        if check(name, data) == .Good { n += 1 }
+        data[at] ^= bit
+    }
+    n
+}
+
+test "a changed byte never stops the program and is found where a checksum covers it" {
+    provide { std.sys.Host } {
+        assert unnoticed("numbers.xz", 0, 468)? == 0
+        assert unnoticed("blocks.xz", 0, 868)? == 0
+        // Behind the date and the name of the packed file.
+        assert unnoticed("numbers.gz", 22, 1669)? == 0
+        // Behind the header, only a few unused bits don't count.
+        assert unnoticed("numbers.zst", 7, 1570)? == 3
+        for name in HEALTHY { let _ = unnoticed(name, 0, fixture(name)?.len())? }
+    }
+}
+
+test "other bytes around a zip do no harm" {
+    provide { std.sys.Host } {
+        let zip = fixture("letters.zip")?
+        assert check_zip(join(zip, b"\n")) == .Good
+        assert check_zip(join(zip, zeros(70_000))) == .Good
+        assert check_zip(join(b"MZ, a program that unpacks itself", zip)) == .Good
+        assert check_zip(join(zip, fixture("streamed.zip")?)) == .Good
+        assert check_zip(join(b"PK\x05\x06", zeros(18))) == .Good
+    }
+}
+
+test "a zip can have a comment" {
+    provide { std.sys.Host } {
+        let zip = fixture("letters.zip")?
+        // This one even looks like the end of a zip.
+        let commented = patch(join(zip, b"see PK\x05\x06 here"), zip.len() - 2, b"\x0d\x00")
+        assert check_zip(commented) == .Good
+        assert check_zip(commented[..commented.len() - 1]) == damaged_because("extra information is damaged, the files inside still open")
+    }
+}
+
+test "a zip inside of a zip that stops early doesn't count" {
+    provide { std.sys.Host } {
+        let start = join(b"PK\x03\x04 the header of a bigger archive", fixture("letters.zip")?)
+        assert check_zip(start) == damaged_because("the end of the file is missing")
+        assert check_zip(join(start, zeros(600))) == damaged_because("the rest of the file is only zeros")
+    }
+}
+
+// Where things are in letters.zip.
+priv const FIRST_DATA: u64 = 132
+priv const SECOND_DATA: u64 = 426
+priv const FIRST_IN_LIST: u64 = 651
+
+test "damage inside of a zip is counted and named" {
+    provide { std.sys.Host } {
+        let zip = patch(fixture("letters.zip")?, FIRST_DATA + 50, b"?")
+        assert check_zip(zip) == damaged_because("1 of 4 files inside is damaged: letters/first.txt")
+        assert check_zip(patch(zip, SECOND_DATA + 9, b"?")) == damaged_because("2 of 4 files inside are damaged, first: letters/first.txt")
+        assert check_zip(patch(zip, end_of(zip) + 10, b"\x07")) == damaged_because("1 of 4 files inside is damaged: letters/first.txt")
+        assert check_zip(patch(fixture("letters.zip")?, end_of(zip) + 10, b"\x07")) == damaged_because("the list of files inside is damaged")
+    }
+}
+
+test "what a zip says twice may differ, but not by a single bit" {
+    provide { std.sys.Host } {
+        let zip = fixture("letters.zip")?
+        let name = FIRST_DATA - 17
+        assert check_zip(patch(zip, name, b"letters\\")) == .Good
+        assert check_zip(patch(zip, name, b"lettess")) == damaged_because("extra information is damaged, the files inside still open")
+        // The checksum was never filled in.
+        assert check_zip(patch(zip, FIRST_IN_LIST + 16, zeros(4))) == .Good
+        // The size of the packed data includes the first bytes behind it.
+        let streamed = fixture("streamed.zip")?
+        let last = std.bytes.rfind(streamed, b"PK\x01\x02") ?? 0
+        assert check_zip(patch(streamed, last + 20, [streamed[last + 20] + 3])) == .Good
+    }
+}
+
+test "a zip that can't be read completely is not called damaged" {
+    provide { std.sys.Host } {
+        let zip = fixture("letters.zip")?
+        assert check_zip(fixture("locked.zip")?) == unchecked_because("locked with a password")
+        assert check_zip(fixture("bzip2.zip")?) == unchecked_because("2 of 4 files inside use a compression this tool can't read")
+        let locked = patch(zip, FIRST_IN_LIST + 8, b"\x01")
+        assert check_zip(locked) == unchecked_because("1 of 4 files inside is locked with a password")
+        assert check_zip(patch(locked, SECOND_DATA + 9, b"?")) == damaged_because("1 of 4 files inside is damaged: letters/old/second.txt")
+        assert check_zip(patch(zip, end_of(zip) + 4, b"\x02")) == unchecked_because("one part of a split archive")
+        // Ten entries for the same data.
+        let streamed = fixture("streamed.zip")?
+        let last = std.bytes.rfind(streamed, b"PK\x01\x02") ?? 0
+        let end = end_of(streamed)
+        let many = streamed[..end].to_vec()
+        for _ in 0..9u64 { many.push_bytes(streamed[last..end]) }
+        assert check_zip(join(many, patch(streamed[end..], 10, b"\x10"))) == unchecked_because("the files inside overlap, checking them could take forever")
+    }
+}
+
+test "several packed files in a row are fine, and so are other bytes behind them" {
+    provide { std.sys.Host } {
+        for name in ["numbers.gz", "blocks.xz", "numbers.zst"] {
+            let data = fixture(name)?
+            assert check(name, join(data, data)) == .Good
+            assert check(name, join(data, zeros(512))) == .Good
+            assert check(name, join(data, b"something else")) == .Good
+            assert check(name, join(data, data[..data.len() - 1])) == damaged_because("the end of the file is missing")
+            assert check(name, join(data[..200], zeros(600))) == damaged_because("the rest of the file is only zeros")
+        }
+        let zst = fixture("numbers.zst")?
+        assert check_zstd(join(join(zst, b"\x50\x2a\x4d\x18\x03\x00\x00\x00abc"), zst)) == .Good
+    }
+}
+
+test "packed files that need something else are not called damaged" {
+    provide { std.sys.Host } {
+        assert check_gzip(b"\x1f\x8b\x07 something else") == unchecked_because("uses a compression this tool can't read")
+        assert check_xz(fixture("x86.xz")?) == unchecked_because("uses a compression this tool can't read")
+        assert check_zstd(fixture("dictionary.zst")?) == unchecked_because("needs a separate dictionary file to unpack")
+        // Needs 2 GB of memory.
+        assert check_zstd(b"\x28\xb5\x2f\xfd\x00\xa8\x01\x00\x00") == unchecked_because("too big to unpack here")
+    }
+}
+
+/// A tar header with only the fields that matter here. `high` is for programs that add up bytes as signed numbers.
+priv fn header(name: [u8], kind: u8, size: [u8], high: u64) -> Vec<u8> {
+    let h = zeros(BLOCK)
+    h.copy_from_slice(0, name, 0, name.len())
+    h.copy_from_slice(124, size, 0, size.len())
+    h[156] = kind
+    let sum: u64 = 8 * 32
+    for b in h.view_of() { sum += b.to_u64() }
+    for i in 0..6u64 { h[153 - i] = '0' + ((sum - high) >> (3 * i) & 7).to_u8() }
+    h
+}
+
+/// A file inside of a tar.
+priv fn file(name: [u8], size: [u8], data: [u8]) -> Vec<u8> {
+    join(join(header(name, '0', size, 0), data), zeros((BLOCK - data.len() % BLOCK) % BLOCK))
+}
+
+test "a tar may end and go on in many ways" {
+    provide { std.sys.Host } {
+        let tar = fixture("ustar.tar")?
+        assert check_tar(tar[..tar.len() - 1024]) == .Good
+        assert check_tar(join(tar, fixture("gnu.tar")?)) == .Good
+        assert check_tar(join(tar, b"d41d8cd98f00b204e9800998ecf8427e  ustar.tar")) == .Good
+        assert check_tar(join(tar, fixture("numbers.zst")?)) == .Good
+        assert check_tar(join(tar, zeros(2_000_000))) == .Good
+    }
+}
+
+test "a tar may say sizes in many ways" {
+    let next = file(b"next", b"5", b"hello")
+    assert check_tar(join(file(b"plain bytes", b"\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03", b"abc"), next)) == .Good
+    assert check_tar(join(file(b"spaces", b"          3 ", b"abc"), next)) == .Good
+    assert check_tar(join(join(header(b"about the next", 'x', b"12", 0), patch(zeros(BLOCK), 0, b"10 size=3\n")), join(file(b"none", b"", b"abc"), next))) == .Good
+    // Links have no content, but some programs write the size of the other file there, and some the file itself.
+    assert check_tar(join(header(b"link", '1', b"2000", 0), next)) == .Good
+    assert check_tar(join(join(header(b"link", '1', b"5", 0), patch(zeros(BLOCK), 0, b"hello")), next)) == .Good
+    assert check_tar(join(header(b"signed \xe4\xf6\xfc", '0', b"", 3 * 256), next)) == .Good
+    assert check_tar(join(header(b"negative", '0', b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 0), next)) == unchecked_because("a kind of tar file this tool can't read")
+}
+
+test "what a tar lost is found" {
+    provide { std.sys.Host } {
+        let tar = fixture("ustar.tar")?
+        assert check_tar(patch(tar, 9 * BLOCK + 3, b"?")) == damaged_because("the data after letters/first.txt is damaged")
+        assert check_tar(patch(tar, 0, b"?")) == damaged_because("the start of the file is damaged")
+        // A lost block of the disk that takes a header with it.
+        assert check_tar(patch(tar, 8 * BLOCK, zeros(3 * BLOCK))) == damaged_because("a part in the middle of the file is only zeros")
+        assert check_tar(tar[..4000]) == damaged_because("the end of the file is missing")
+        let long_name = header(b"about the next", 'L', b"", 0)
+        assert check_tar(long_name) == damaged_because("the end of the file is missing")
+        assert check_tar(join(long_name, zeros(1024))) == damaged_because("the rest of the file is only zeros")
+        // The copy stopped inside of a file.
+        assert check_tar(join(header(b"big", '0', b"100000", 0), zeros(2_000_000))) == damaged_because("the rest of the file is only zeros")
+    }
+}
