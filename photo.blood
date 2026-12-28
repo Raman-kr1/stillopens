@@ -300,6 +300,7 @@ priv fn walk(data: [u8]) fails { Cut, Broken, Unknown } {
         // Before the picture, stray bytes do no harm; behind it, something is lost.
         if picture.scans > 0 && !is_filling(data, at, mark) { fail picture.broken() }
         code = if mark < data.len() { data[mark + 1] } else { 0 }
+        // ponytail: what comes behind the end marker (a second picture, the film of a motion photo) isn't checked.
         if code == 0 || code == 0xd8 || code == 0xd9 { break }
         at = mark + 2
         if code == 0x01 || is_restart(code) { continue }
@@ -327,7 +328,8 @@ priv fn walk(data: [u8]) fails { Cut, Broken, Unknown } {
                 picture.scans += 1
                 at = picture.walk_scan(data, at, scan)?
             },
-            // More lines than the header says, tables for a kind that isn't read here, comments, camera data.
+            // The height again, tables for a kind that isn't read here, comments, camera data.
+            // ponytail: the small preview and the colour profile among the camera data aren't checked.
             0xcc | 0xdc | 0xfe => {},
             _ if code >= 0xe0 && code <= 0xef => {},
             _ => fail Unknown { why: "a rare kind of JPEG that can't be read here" },
