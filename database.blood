@@ -20,8 +20,10 @@ priv struct Pages {
 priv struct Walk {
     /// Bytes of each page that SQLite uses; the rest belongs to extensions.
     priv usable: u64
-    /// Pages are numbered from 1 to `count`.
+    /// Pages are numbered from 1 to `count`. Files by very old versions of SQLite don't say how many
+    /// there are; then it is what the file has room for, and `stated` is false.
     priv count: u64
+    priv stated: bool
     /// The page at 1 GiB, which SQLite never uses.
     priv lock: u64
     /// Whether the file has maps that say who uses each page ("auto-vacuum").
@@ -29,14 +31,21 @@ priv struct Walk {
     /// By page number: `USED`, `BROKEN`.
     priv marks: Vec<u8>
     priv missing: bool = false
-    priv map_broken: bool = false
-    /// First pages of tables and indexes, each with the page that names it.
-    priv roots: Vec<(u64, u64)> = []
+    /// The free list, the maps or the header's facts about them are wrong. Reading works without them.
+    priv lists_broken: bool = false
+    /// How text is written: 2 and 3 are the two kinds of UTF-16, anything else is UTF-8.
+    priv encoding: u8
+    priv roots: Vec<Root> = []
     /// Scratch: by offset in the page being checked, the size of the cell there. All 0 between pages.
     priv sizes: Vec<u16>
     /// Scratch: the start of a row that goes on in other pages.
     priv row: std.bytes.Bytes
 }
+
+/// The first page of a table or index, and the page that names it. Tables number their rows, indexes
+/// and tables made `WITHOUT ROWID` don't.
+@derive(Copy)
+priv struct Root { priv page: u64, priv from: u64, priv numbered: bool, priv unnumbered: bool }
 
 /// The bytes of page `n`, or `.None` if the file ends before them.
 priv fn page_at(p: Pages, n: u64) -> Option<[u8]> {
@@ -61,19 +70,23 @@ priv fn map_page(w: Walk, n: u64) -> u64 {
 /// Takes page `n` for the one place that uses it. False if that can't be: there is no such page, or
 /// it has another use already. `kind` and `parent` are what the map must say about it.
 priv fn claim(mut w: Walk, pages: Pages, n: u64, kind: u8, parent: u64) -> bool {
+    if n > w.count && !w.stated {
+        w.missing = true
+        return true
+    }
     if n == 0 || n > w.count || n == w.lock || w.marks[n] & USED != 0 { return false }
     if w.mapped {
         let map = map_page(w, n)
         if map == n { return false }
         let at = 5 * (n - map - 1)
         let fits = if page_at(pages, map) is .Some(page) { page[at] == kind && std.bytes.load_u32_be(page, at + 1).to_u64() == parent } else { false }
-        if !fits { w.map_broken = true }
+        if !fits { w.lists_broken = true }
     }
     w.marks[n] = w.marks[n] | USED
     true
 }
 
-/// Whether the list of free pages is in order and has `count` pages.
+/// Whether the list of free pages, which starts on page `first`, is in order and has `count` pages.
 priv fn check_free(mut w: Walk, pages: Pages, first: u64, count: u64) -> bool {
     let next = first
     let left = count
@@ -123,24 +136,22 @@ priv fn check_pages(data: [u8], wal: [u8], move newer: Newer) -> stillopens.Verd
     let first: [u8] = if newer.at.len() > 1 && newer.at[1] != 0 { wal[newer.at[1]..] } else { data }
     if first.len() < 100 { return .Damaged { why: "the end of the file is missing" } }
     let reserved = first[20].to_u64()
-    // Encrypted databases need room for a key check in every page, and hide even these 20 zeros.
-    if reserved >= 16 && !only_zeros(first[72..92], 0) { return .Unchecked { why: "locked with a password" } }
-    let stated = std.bytes.load_u16_be(first, 16).to_u64()
-    let size: u64 = if stated == 1 { 65536 } else { stated }
+    // An encrypted database keeps a check value in each page, and even these 20 zeros are encrypted.
+    if reserved >= 16 && std.bytes.count_byte(first[72..92], 0) < 10 { return .Unchecked { why: "locked with a password" } }
+    let size = std.bytes.load_u16_be(first, 16).to_u64()
+    if size == 1 { size = 65536 }
     if size < 512 || size & (size - 1) != 0 || size - reserved < 480 || !std.bytes.eq(first[21..24], b"\x40\x20\x20") {
         return .Damaged { why: "the start of the database is broken" }
     }
-    if first[19] > 2 || std.bytes.load_u32_be(first, 44) > 4 { return .Unchecked { why: "made by a newer version of SQLite" } }
+    if first[19] > 2 || first[47] > 4 { return .Unchecked { why: "made by a newer version of SQLite" } }
     if newer.count != 0 && newer.size != size { return .Unchecked { why: "its -wal file belongs to another database" } }
 
-    // Old versions of SQLite don't keep the number of pages up to date; then the file's size counts.
     let there = if newer.count != 0 { newer.count } else { data.len() / size }
-    let known = std.bytes.load_u32_be(first, 28).to_u64()
-    let counted = known != 0 && std.bytes.eq(first[24..28], first[92..96])
-    let count = if counted { known } else { there }
-    if count > there {
-        return .Damaged { why: "the end of the file is missing (${count - there} of $count pages)" }
-    }
+    let count = std.bytes.load_u32_be(first, 28).to_u64()
+    // The number is only good if the same change wrote it that changed the file last.
+    let stated = count != 0 && std.bytes.eq(first[24..28], first[92..96])
+    if !stated { count = there }
+    if count > there { return .Damaged { why: "the end of the file is missing (${count - there} of $count pages)" } }
     if count == 0 || count > (data.len() + wal.len()) / 4 { return .Damaged { why: "the end of the file is missing" } }
     if count > stillopens.MAX_UNPACKED / 9 { return .Unchecked { why: "too big to unpack here" } }
 
@@ -148,28 +159,33 @@ priv fn check_pages(data: [u8], wal: [u8], move newer: Newer) -> stillopens.Verd
     let w = Walk {
         usable: size - reserved,
         count,
+        stated,
         lock: 1_073_741_824 / size + 1,
         mapped: std.bytes.load_u32_be(first, 52) != 0,
+        encoding: first[59] & 3,
         marks: Vec.filled<u8>(count + 1, 0),
         sizes: Vec.filled<u16>(size, 0),
         row: std.bytes.Bytes.new(),
     }
     w.marks[1] = USED
-    check_tree(mut w, pages, 1)
+    check_tree(mut w, pages, Root { page: 1, from: 1, numbered: true, unnumbered: false })
     let roots = std.mem.take(mut w.roots)
     let last_root: u64 = 1
     for r in roots {
-        last_root = std.num.max(last_root, r.0)
-        if claim(mut w, pages, r.0, 1, 0) { check_tree(mut w, pages, r.0) } else { mark_broken(mut w, r.1) }
+        last_root = std.num.max(last_root, r.page)
+        if claim(mut w, pages, r.page, 1, 0) { check_tree(mut w, pages, r) } else { mark_broken(mut w, r.from) }
     }
-    let free = check_free(mut w, pages, std.bytes.load_u32_be(first, 32).to_u64(), std.bytes.load_u32_be(first, 36).to_u64())
-    if w.mapped && std.bytes.load_u32_be(first, 52).to_u64() != last_root { w.map_broken = true }
-    if !w.mapped && std.bytes.load_u32_be(first, 64) != 0 { w.map_broken = true }
-    if w.missing { return .Damaged { why: "the end of the file is missing" } }
-    verdict(w, pages, free)
+    if !check_free(mut w, pages, std.bytes.load_u32_be(first, 32).to_u64(), std.bytes.load_u32_be(first, 36).to_u64()) { w.lists_broken = true }
+    // With maps, the header has the highest first page of a table; without maps, it can't ask for them.
+    if w.mapped && std.bytes.load_u32_be(first, 52).to_u64() != last_root { w.lists_broken = true }
+    if !w.mapped && std.bytes.load_u32_be(first, 64) != 0 { w.lists_broken = true }
+    // Extra bytes after the last page in use do no harm.
+    while !stated && w.marks[w.count] == 0 { w.count -= 1 }
+    verdict(w, pages)
 }
 
-priv fn verdict(w: Walk, pages: Pages, free: bool) -> stillopens.Verdict {
+/// Puts what was found into words, the worst first.
+priv fn verdict(w: Walk, pages: Pages) -> stillopens.Verdict {
     let broken: u64 = 0
     let first_broken: u64 = 0
     let last_broken: u64 = 0
@@ -191,8 +207,8 @@ priv fn verdict(w: Walk, pages: Pages, free: bool) -> stillopens.Verdict {
         if broken == 1 { return .Damaged { why: "database page $first_broken is broken" } }
         return .Damaged { why: "$broken pages of the database are broken, first: page $first_broken" }
     }
-    if !free { return .Damaged { why: "the list of free pages is broken, the database still opens" } }
-    if w.map_broken { return .Damaged { why: "the map of its pages is broken, the database still opens" } }
+    if w.missing { return .Damaged { why: "the end of the file is missing" } }
+    if w.lists_broken { return .Damaged { why: "an internal list of pages is broken, the database still opens" } }
     if lost == 1 { return .Damaged { why: "database page $first_lost is lost, the database still opens" } }
     if lost > 1 { return .Damaged { why: "$lost pages are lost, first: page $first_lost; the database still opens" } }
     .Good

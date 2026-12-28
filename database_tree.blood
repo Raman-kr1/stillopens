@@ -7,18 +7,15 @@ priv struct Visit { priv page: u64, priv from: u64, priv depth: u64, priv low: i
 
 /// One table or index while its pages are checked.
 priv struct Tree {
+    priv root: Root
     priv todo: Vec<Visit>
-    /// Page 1 is the table that lists all tables and indexes.
-    priv list: bool
-    /// Tables number their rows, indexes don't.
-    priv numbered: bool = false
     /// How far down the pages without pages below them are, once one was seen.
     priv bottom: Option<u64> = .None
 }
 
-/// Checks the table or index that starts on page `root`, which is claimed already.
-priv fn check_tree(mut w: Walk, pages: Pages, root: u64) {
-    let tree = Tree { todo: [Visit { page: root, from: root, depth: 0, low: std.i64.MIN, high: std.i64.MAX }], list: root == 1 }
+/// Checks a whole table or index. Its first page is claimed already.
+priv fn check_tree(mut w: Walk, pages: Pages, root: Root) {
+    let tree = Tree { root, todo: [Visit { page: root.page, from: root.from, depth: 0, low: std.i64.MIN, high: std.i64.MAX }] }
     while tree.todo.len() > 0 {
         let v = tree.todo[tree.todo.len() - 1]
         tree.todo.truncate(tree.todo.len() - 1)
@@ -76,14 +73,16 @@ priv fn check_page(mut w: Walk, pages: Pages, page: [u8], v: Visit, mut tree: Tr
         content: if content == 0 { 65536 } else { content },
     }
     if l.content > page.len() || l.array + 2 * l.cells > l.content { return false }
-    if v.depth == 0 { tree.numbered = l.numbered } else if l.numbered != tree.numbered { return false }
+    if !(if l.numbered { tree.root.numbered } else { tree.root.unnumbered }) { return false }
+    // The pages below must be of the same kind as the first one.
+    if l.numbered { tree.root.unnumbered = false } else { tree.root.numbered = false }
     // Only an empty table has a page without cells. Page 1 is special: it has less room than the
     // others, so it can have one page below it and no cells.
     if l.cells == 0 && (v.depth > 0 || !l.leaf && v.page != 1) { return false }
     if l.leaf {
         if tree.bottom is .Some(bottom) { if bottom != v.depth { mark_broken(mut w, v.from) } } else { tree.bottom = .Some(v.depth) }
     }
-    if !check_cells(mut w, pages, page, v, l, tree.list) || !covered(mut w, page, l) {
+    if !check_cells(mut w, pages, page, v, l, tree.root.page == 1) || !covered(mut w, page, l) {
         std.slice.fill(mut w.sizes, 0)
         return false
     }
@@ -198,7 +197,8 @@ priv fn push_below(mut w: Walk, pages: Pages, page: [u8], v: Visit, l: Layout, m
 /// it goes on. False if `owner` is broken.
 priv fn check_row(mut w: Walk, pages: Pages, local: [u8], total: u64, more: u64, owner: u64, list: bool) -> bool {
     let (head, next) = varint(local, 0)
-    if next == 0 || head > total { return false }
+    // SQLite refuses rows with a longer list of column types too: 32768 columns with 3 bytes each.
+    if next == 0 || head > total || head > 98_307 { return false }
     let want = if list { total } else { head }
     let gather = want > local.len()
     if local.len() < total {
@@ -208,11 +208,7 @@ priv fn check_row(mut w: Walk, pages: Pages, local: [u8], total: u64, more: u64,
     }
     let row: [u8] = if gather { w.row.view_of() } else { local }
     if !filled(row, total) { return false }
-    if list {
-        let root = root_of(row)
-        if root != 0 { w.roots.push((root, owner)) }
-    }
-    true
+    !list || read_entry(mut w, row, owner)
 }
 
 /// Follows a row of `rest` more bytes through its extra pages, from `first` on, and adds them to
@@ -263,26 +259,54 @@ priv fn filled(row: [u8], total: u64) -> bool {
     at == head && left == 0
 }
 
-/// The first page of a table or index from its row in the list of tables: type, name, table name,
-/// first page, SQL text. 0 for a view or a trigger.
-priv fn root_of(row: [u8]) -> u64 {
+/// Notes the first page of a table or index from its row in the list of tables: type, name, table
+/// name, first page, SQL text. False if the row makes no sense.
+priv fn read_entry(mut w: Walk, row: [u8], owner: u64) -> bool {
     let (head, first) = varint(row, 0)
     let at = first
     let value = head
+    let index = false
     for column in 0..4 {
-        if at >= head { return 0 }
+        if at >= head { return false }
         let (kind, next) = varint(row, at)
-        let size = column_size(kind)
-        if column == 3 {
-            if kind == 9 { return 1 }
-            if kind == 0 || kind > 6 { return 0 }
-            let page: u64 = 0
-            // A number below zero ends up far above any page number.
-            for i in value..value + size { page = (page << 8) | row[i].to_u64() }
-            return if row[value] >= 0x80 { std.u64.MAX } else { page }
+        let end = value + column_size(kind)
+        if column == 0 {
+            let name = row[value..end]
+            index = is_word(name, b"index", w.encoding)
+            if !index && !is_word(name, b"table", w.encoding) { return is_word(name, b"view", w.encoding) || is_word(name, b"trigger", w.encoding) }
         }
-        value += size
+        if column == 3 {
+            if kind == 7 || kind > 9 || value < end && row[value] >= 0x80 { return false }
+            let page: u64 = if kind == 9 { 1 } else { 0 }
+            for i in value..end { page = (page << 8) | row[i].to_u64() }
+            // A virtual table has no pages of its own.
+            if page == 0 { return !index }
+            w.roots.push(Root { page, from: owner, numbered: !index, unnumbered: index || mentions(row[end..], b"without") })
+        }
+        value = end
         at = next
     }
-    0
+    true
+}
+
+/// Whether `text` is `word` in the database's way to write text.
+priv fn is_word(text: [u8], word: [u8], encoding: u8) -> bool {
+    if encoding < 2 { return std.bytes.eq(text, word) }
+    if text.len() != 2 * word.len() { return false }
+    let low: u64 = if encoding == 2 { 0 } else { 1 }
+    for i in 0..word.len() {
+        if text[2 * i + low] != word[i] || text[2 * i + 1 - low] != 0 { return false }
+    }
+    true
+}
+
+/// Whether `text` has `word` in it, in small or capital letters and in any way to write text.
+priv fn mentions(text: [u8], word: [u8]) -> bool {
+    let found: u64 = 0
+    for c in text {
+        if c == 0 { continue }
+        if c | 0x20 == word[found] { found += 1 } else { found = if c | 0x20 == word[0] { 1 } else { 0 } }
+        if found == word.len() { return true }
+    }
+    false
 }
