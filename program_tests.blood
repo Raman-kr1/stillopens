@@ -106,6 +106,7 @@ test "the worker looks at a file and what is beside it" {
         shell(dir, """
             : > empty.jpg; printf hello > text.zip; printf hello > notes.db; mkfifo pipe.jpg; mkdir folder.jpg
             : > closed.jpg; chmod 000 closed.jpg
+            : > alias.jpg; printf x > alias.jpg/..namedfork/rsrc || rm alias.jpg # only a Mac has this second part
             printf 'SQLite format 3\\0' > open.db; printf x > open.db-journal
             printf 'SQLite format 3\\0' > done.db; printf '\\0x' > done.db-journal
         """)?
@@ -116,6 +117,7 @@ test "the worker looks at a file and what is beside it" {
         assert looked(dir, "missing.jpg") == "\tU\tmoved or deleted during the check\n"
         assert looked(dir, "pipe.jpg").starts_with("\tE\tcan't open this file: ")
         assert looked(dir, "folder.jpg").starts_with("\tE\tcan't open this file: ")
+        assert std.os.linux() || looked(dir, "alias.jpg") == "\tS\tother type\n"
         assert looked(dir, "open.db") == "sqlite\tU\ta change was not finished; open it once with its own app\n"
         // This journal is finished, so the checker gets the database.
         assert !looked(dir, "done.db").contains("a change")

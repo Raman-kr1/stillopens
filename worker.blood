@@ -59,7 +59,7 @@ priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } 
     let data: [u8] = map.view_of()
     let kind: Kind = match decide(name_of(path), data) {
         .Check { kind } => kind,
-        .Done { verdict } => return Answer.of("", verdict),
+        .Done { verdict } => return Answer.of("", if data.len() == 0 && has_resources(path) { .Unchecked { why: OTHER_TYPE } } else { verdict }),
     }
     let verdict = if kind == .Sqlite { check_database(path, data)? } else { check(kind, data, []) }
     // Another program is writing this file, so what looks broken can be half of a change.
@@ -67,6 +67,14 @@ priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } 
         return Answer.of(kind.name(), .Unchecked { why: "another program changed it during the check" })
     }
     Answer.of(kind.name(), verdict)
+}
+
+/// Whether the file at `path` has a second part, the resource fork. An alias from an old Mac keeps
+/// all its content there and looks empty.
+priv fn has_resources(path: [u8]) -> bool needs { std.os.Libc } {
+    let fork = std.bytes.Bytes.from_vec(std.slice.to_vec(path))
+    fork.push_str("/..namedfork/rsrc")
+    try { std.sys.stat_meta(stat_file(fork.view_of())?).len > 0 } catch { std.os.Errno { .. } => false }
 }
 
 /// Checks a database together with the files SQLite keeps beside it.

@@ -157,7 +157,7 @@ priv fn kind_by_name(name: [u8]) -> Option<Kind> {
 /// The name of the well-known type `data` starts like.
 priv fn other_type(data: [u8]) -> Option<str> {
     // Where the mark is, the mark, and the name. The first match counts.
-    let marks: [(u64, [u8], str); 40] = [
+    let marks: [(u64, [u8], str); 44] = [
         (4, b"ftyphei", "a HEIC file"), (4, b"ftyphev", "a HEIC file"), (4, b"ftypmif1", "a HEIF file"),
         (4, b"ftypmsf1", "a HEIF file"), (4, b"ftypavi", "an AVIF file"), (4, b"ftypqt", "a QuickTime film"),
         (4, b"ftypcrx", "a Canon raw photo"), (4, b"ftyp", "an MP4 file"), (4, b"moov", "a QuickTime film"),
@@ -171,7 +171,9 @@ priv fn other_type(data: [u8]) -> Option<str> {
         (0, b"Rar!", "a RAR archive"), (0, b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (0, b"BZh", "a bzip2 file"),
         (0, b"\x1f\x9d", "an old .Z file"), (0, b"\x5d\x00\x00", "an old LZMA file"), (0, b"\x04\x22\x4d\x18", "an LZ4 file"),
         (0, b"PK\x07\x08", "a part of a split archive"), (0, b"PK00", "a part of a split archive"),
-        (0, b"MZ", "a Windows program"), (0, b"#!", "a script"),
+        (0, b"MZ", "a Windows program"), (0, b"#!", "a script"), (0, b"MSCF", "a cabinet archive"), (0, b"II\xbc", "a JPEG XR file"),
+        // Old network drives keep the companion of `photo.jpg` as `.AppleDouble/photo.jpg`.
+        (0, b"\x00\x05\x16", "a Mac companion file"), (0, b"book\x00\x00\x00\x00mark", "a Mac alias"),
         (0, b"\xff\xfe", "a text file"), (0, b"\xfe\xff", "a text file"),
     ]
     for (at, mark, what) in marks {
