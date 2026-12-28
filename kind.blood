@@ -1,24 +1,113 @@
+/// What a file is. Its content decides; its name only counts when the content says nothing.
 namespace stillopens
 
-/// The file types this program can check.
+/// A kind of file this program can check.
 @derive(Copy, Eq, Show)
 pub enum Kind { Jpeg, Png, Gif, Webp, Zip, Pdf, Flac, Sqlite, Gzip, Xz, Zstd, Tar }
 
-/// Recognises a file by its first bytes; the file name plays no part.
+/// The kind's name in the `--json` output.
+pub fn Kind.name(kind: Kind) -> str {
+    match kind {
+        .Jpeg => "jpeg",
+        .Png => "png",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Zip => "zip",
+        .Pdf => "pdf",
+        .Flac => "flac",
+        .Sqlite => "sqlite",
+        .Gzip => "gzip",
+        .Xz => "xz",
+        .Zstd => "zstd",
+        .Tar => "tar",
+    }
+}
+
+/// The next step for a file.
+@derive(Eq, Show)
+pub enum Next {
+    /// Hand the whole content to the checker for this kind.
+    Check { kind: Kind },
+    /// Name and content already give the answer.
+    Done { verdict: Verdict },
+}
+
+/// The reason for a file of a type this program does not know.
+pub const OTHER_TYPE: str = "other type"
+
+/// The reason for a file whose content is not on this computer.
+pub const IN_CLOUD: str = "only in the cloud, not on this disk"
+
+/// The reason for a file or an archive that needs a password.
+pub const LOCKED: str = "locked with a password"
+
+priv const BAD_START: str = "the beginning of the file is damaged"
+
+/// File name endings that promise a kind. `.db` is missing: many programs use it for other things.
+priv const ENDINGS: [(str, Kind); 23] = [
+    ("jpg", .Jpeg), ("jpeg", .Jpeg), ("png", .Png), ("gif", .Gif), ("webp", .Webp), ("pdf", .Pdf),
+    ("zip", .Zip), ("docx", .Zip), ("xlsx", .Zip), ("pptx", .Zip), ("odt", .Zip), ("ods", .Zip),
+    ("odp", .Zip), ("epub", .Zip), ("jar", .Zip), ("flac", .Flac), ("sqlite", .Sqlite), ("sqlite3", .Sqlite),
+    ("gz", .Gzip), ("tgz", .Gzip), ("xz", .Xz), ("zst", .Zstd), ("tar", .Tar),
+]
+
+/// Recognises a file by its content; the file name plays no part.
 pub fn kind_of(data: [u8]) -> Option<Kind> {
     if std.bytes.starts_with(data, b"\xff\xd8\xff") { return .Some(.Jpeg) }
     if std.bytes.starts_with(data, b"\x89PNG\r\n\x1a\n") { return .Some(.Png) }
     if std.bytes.starts_with(data, b"GIF87a") || std.bytes.starts_with(data, b"GIF89a") { return .Some(.Gif) }
-    if std.bytes.starts_with(data, b"RIFF") && data.len() >= 12 && std.bytes.eq(data[8..12], b"WEBP") { return .Some(.Webp) }
+    if std.bytes.starts_with(data, b"RIFF") && marked(data, 8, b"WEBP") { return .Some(.Webp) }
     if std.bytes.starts_with(data, b"PK\x03\x04") || std.bytes.starts_with(data, b"PK\x05\x06") { return .Some(.Zip) }
     if std.bytes.starts_with(data, b"%PDF-") { return .Some(.Pdf) }
-    if std.bytes.starts_with(data, b"fLaC") { return .Some(.Flac) }
+    if marked(data, id3_len(data), b"fLaC") { return .Some(.Flac) }
     if std.bytes.starts_with(data, b"SQLite format 3\x00") { return .Some(.Sqlite) }
-    if std.bytes.starts_with(data, b"\x1f\x8b") { return .Some(.Gzip) }
+    if std.bytes.starts_with(data, b"\x1f\x8b\x08") { return .Some(.Gzip) }
     if std.bytes.starts_with(data, b"\xfd7zXZ\x00") { return .Some(.Xz) }
     if std.bytes.starts_with(data, b"\x28\xb5\x2f\xfd") { return .Some(.Zstd) }
-    if data.len() >= 262 && std.bytes.eq(data[257..262], b"ustar") { return .Some(.Tar) }
+    if marked(data, 257, b"ustar") { return .Some(.Tar) }
     .None
+}
+
+/// What to do with the file called `name` (without its folder) that holds `data`.
+pub fn decide(name: [u8], data: [u8]) -> Next {
+    if kind_of(data) is .Some(kind) { return .Check { kind } }
+    if std.bytes.starts_with(name, b".") && std.bytes.ends_with(name, b".icloud") { return unchecked(IN_CLOUD) }
+    // A Mac writes `._photo.jpg` and Office writes `~$report.docx` beside the file they belong to.
+    if std.bytes.starts_with(name, b"._") || std.bytes.starts_with(name, b"~$") { return unchecked(OTHER_TYPE) }
+    let .Some(kind) = kind_by_name(name) else { return unchecked(OTHER_TYPE) }
+
+    if data.len() == 0 {
+        // SQLite itself leaves a file empty until something is written to it.
+        return if kind == .Sqlite { unchecked("the file is empty, as a new database is") } else { damaged("the file is empty") }
+    }
+    if only_zeros(data) {
+        // An archive with nothing in it is a small file of zeros, usually 10 KB.
+        return if kind == .Tar && data.len() <= 1_048_576 { unchecked("an empty archive, or its content is lost") } else { damaged("the file is full of zeros") }
+    }
+    if kind == .Pdf && holds(data[0..std.num.min(data.len(), 1024)], b"%PDF-") { return .Check { kind } }
+    // A skippable frame in front of the data; LZ4 files can start with the same mark.
+    if kind == .Zstd && data[0] >> 4 == 5 && marked(data, 1, b"\x2a\x4d\x18") { return .Check { kind } }
+    // Old tar files start with the name of a file, which can look like anything.
+    if kind == .Tar { return unchecked(OTHER_TYPE) }
+    // Only the word `WEBP` in front of the picture is broken.
+    if kind == .Webp && marked(data, 12, b"VP8") { return damaged(BAD_START) }
+    let other = other_type(data)
+    if kind == .Zip {
+        if other == .Some("an old Office file") {
+            // Word, Excel and PowerPoint put a file with a password into an old Office file.
+            let locked = holds(data, b"E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e")
+            return unchecked(if locked { LOCKED } else { "it is really an old Office file" })
+        }
+        // The list of what is inside is at the end, so an archive can have a script in front of it.
+        if part_of_zip(data) is .Some(part) {
+            return if part == 0 { .Check { kind } } else { unchecked("it is really a part of a split archive") }
+        }
+    }
+    if other is .Some(what) { return unchecked("it is really $what") }
+    // A text with this word in it is a PDF without its first line.
+    if is_text(data) && !(kind == .Pdf && holds(data, b"endobj")) { return unchecked("it is really a text file") }
+    if kind == .Sqlite && !plain_database(data) { return unchecked("not readable, maybe locked with a password") }
+    damaged(BAD_START)
 }
 
 /// Reads all of `data` as a `kind` file. `wal` is the content of a database's `-wal` file, or empty.
@@ -37,4 +126,102 @@ pub fn check(kind: Kind, data: [u8], wal: [u8]) -> Verdict {
         .Pdf => stillopens.document.check(data),
         .Sqlite => stillopens.database.check(data, wal),
     }
+}
+
+priv fn damaged(why: str) -> Next { .Done { verdict: .Damaged { why: why.clone() } } }
+
+priv fn unchecked(why: str) -> Next { .Done { verdict: .Unchecked { why: why.clone() } } }
+
+/// Whether `mark` stands at byte `at` of `data`.
+priv fn marked(data: [u8], at: u64, mark: [u8]) -> bool { at <= data.len() && std.bytes.starts_with(data[at..], mark) }
+
+priv fn holds(data: [u8], what: [u8]) -> bool { std.bytes.find(data, 0, data.len(), what) < data.len() }
+
+/// The length of the ID3 tag some programs put in front of a FLAC file, or 0.
+priv fn id3_len(data: [u8]) -> u64 {
+    if data.len() < 10 || !std.bytes.starts_with(data, b"ID3") { return 0 }
+    let size: u64 = 0
+    for b in data[6..10] { size = size << 7 | (b & 127).to_u64() }
+    size + (if data[5] & 16 != 0 { 20 } else { 10 })
+}
+
+priv fn kind_by_name(name: [u8]) -> Option<Kind> {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return .None }
+    if dot == 0 { return .None }
+    for (ending, kind) in ENDINGS {
+        if std.bytes.eq_ignore_ascii_case(name, dot + 1, name.len(), ending) { return .Some(kind) }
+    }
+    .None
+}
+
+/// The name of the well-known type `data` starts like.
+priv fn other_type(data: [u8]) -> Option<str> {
+    // Where the mark is, the mark, and the name. The first match counts.
+    let marks: [(u64, [u8], str); 40] = [
+        (4, b"ftyphei", "a HEIC file"), (4, b"ftyphev", "a HEIC file"), (4, b"ftypmif1", "a HEIF file"),
+        (4, b"ftypmsf1", "a HEIF file"), (4, b"ftypavi", "an AVIF file"), (4, b"ftypqt", "a QuickTime film"),
+        (4, b"ftypcrx", "a Canon raw photo"), (4, b"ftyp", "an MP4 file"), (4, b"moov", "a QuickTime film"),
+        (0, b"II*\x00", "a TIFF file"), (0, b"MM\x00*", "a TIFF file"), (0, b"8BPS", "a Photoshop file"),
+        (0, b"\x00\x00\x00\x0cjP  ", "a JPEG 2000 file"), (0, b"\x00\x00\x00\x0cJXL ", "a JPEG XL file"),
+        (0, b"\xff\x0a", "a JPEG XL file"), (0, b"\x00\x00\x01\x00", "an icon file"),
+        (0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "an old Office file"), (0, b"{\\rtf", "an RTF file"),
+        (0, b"%!PS", "a PostScript file"), (0, b"<?xml", "an XML file"), (0, b"bplist00", "a settings file"),
+        (8, b"WAVE", "a WAV file"), (8, b"AVI ", "an AVI film"), (0, b"RIFF", "a RIFF file"), (8, b"AIF", "an AIFF file"),
+        (0, b"ID3", "an MP3 file"), (0, b"OggS", "an Ogg file"), (0, b"\x1aE\xdf\xa3", "a Matroska film"),
+        (0, b"Rar!", "a RAR archive"), (0, b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (0, b"BZh", "a bzip2 file"),
+        (0, b"\x1f\x9d", "an old .Z file"), (0, b"\x5d\x00\x00", "an old LZMA file"), (0, b"\x04\x22\x4d\x18", "an LZ4 file"),
+        (0, b"PK\x07\x08", "a part of a split archive"), (0, b"PK00", "a part of a split archive"),
+        (0, b"MZ", "a Windows program"), (0, b"#!", "a script"),
+        (0, b"\xff\xfe", "a text file"), (0, b"\xfe\xff", "a text file"),
+    ]
+    for (at, mark, what) in marks {
+        if marked(data, at, mark) { return .Some(what.clone()) }
+    }
+    // The marks of these two are too short to stand alone.
+    if data.len() >= 18 && std.bytes.starts_with(data, b"BM") && std.bytes.load_u32_le(data, 6) == 0 && std.bytes.load_u32_le(data, 14) < 256 {
+        return .Some("a BMP file")
+    }
+    if data.len() >= 3 && data[0] == 0xff && data[1] & 0xe0 == 0xe0 && data[1] & 6 != 0 && data[2] & 0xf0 != 0xf0 && data[2] & 12 != 12 {
+        return .Some("an MP3 file")
+    }
+    let text = std.bytes.trim_ascii_start(if std.bytes.starts_with(data, b"\xef\xbb\xbf") { data[3..] } else { data })
+    for tag in ["<!doctype", "<html"] {
+        if text.len() >= tag.len() && std.bytes.eq_ignore_ascii_case(text, 0, tag.len(), tag) { return .Some("a web page") }
+    }
+    .None
+}
+
+/// Whether the first 4 KB are text: whole characters, and no control characters but line ends and tabs.
+priv fn is_text(data: [u8]) -> bool {
+    let head = data[0..std.bytes.utf8_safe_prefix_len(data, 4096)]
+    for b in head {
+        if b < 32 && b != '\n' && b != '\r' && b != '\t' && b != 12 { return false }
+    }
+    std.bytes.is_valid_utf8(head)
+}
+
+/// The first and last 64 KB already tell almost always, which saves reading all of a big file.
+priv fn only_zeros(data: [u8]) -> bool {
+    let part = std.num.min(data.len(), 65_536)
+    zeros(data[0..part]) && zeros(data[data.len() - part..]) && zeros(data)
+}
+
+/// A run of equal bytes is equal to itself moved on by one.
+priv fn zeros(data: [u8]) -> bool { data[0] == 0 && std.bytes.eq(data[1..], data[0..data.len() - 1]) }
+
+/// Whether a database without its first 16 bytes still looks like one that nobody locked: locking
+/// turns the numbers behind them, always small, into random ones. It also never starts with zeros.
+priv fn plain_database(data: [u8]) -> bool {
+    data.len() >= 100 && (zeros(data[0..16])
+        || std.bytes.eq(data[21..24], b"\x40\x20\x20") && std.bytes.load_u32_be(data, 44) <= 4 && std.bytes.load_u32_be(data, 56) <= 3)
+}
+
+/// The number of parts in front of this one, when the end of a ZIP archive is in `data`.
+priv fn part_of_zip(data: [u8]) -> Option<u16> {
+    let tail = data[data.len() - std.num.min(data.len(), 65_557)..]
+    let .Some(at) = std.bytes.rfind(tail, b"PK\x05\x06") else { return .None }
+    if tail.len() - at < 22 { return .None }
+    let part = std.bytes.load_u16_le(tail, at + 4)
+    // Archives over 4 GB can have the real number, always 0, in another place.
+    .Some(if part == 0xffff { 0 } else { part })
 }

@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     entry: "stillopens.main"
     toolchain: "0.0.26"
+    // The folder walk needs raw file names and the cloud flag of macOS, which only `std.os.Libc` gives.
+    ffi: Ffi {}
     deps: [
         Dep { name: "image", source: .Blood }
         Dep { name: "flac", source: .Blood }

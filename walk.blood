@@ -1,0 +1,70 @@
+/// The list of files below a folder.
+namespace stillopens
+
+/// What there is to say about a path on the list.
+@derive(Copy, Eq, Show)
+pub enum Found {
+    File { size: u64 },
+    /// A folder whose content is only in the cloud. Reading it would download it.
+    CloudFolder,
+    /// A folder that can't be read, with the error of the system.
+    Trouble { code: i32 },
+}
+
+pub struct Entry {
+    pub path: std.bytes.Bytes,
+    pub found: Found,
+}
+
+/// Adds every file below the folder `root` to `list`: first what is in its subfolders, then its own
+/// files, both sorted by name. Links and special files are left out.
+pub fn walk(root: [u8], mut list: Vec<Entry>, mut report: Report) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    // Found back to front: a folder's own files before its subfolders, and the last name first. So
+    // no list of half-finished folders is needed.
+    let found: Vec<Entry> = []
+    let folders: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.slice.to_vec(root))]
+    let first = true
+    while folders.try_pop() is .Some(folder) {
+        let files: Vec<Entry> = []
+        let below: Vec<std.bytes.Bytes> = []
+        try { read_folder(folder.view_of(), first, mut files, mut below)? } catch {
+            std.os.Errno { code } => files.push(Entry { path: folder, found: .Trouble { code } }),
+        }
+        files.sort_by(|a: Entry, b: Entry| -> std.Ordering { std.bytes.cmp(b.path.view_of(), a.path.view_of()) })
+        below.sort_by(|a: std.bytes.Bytes, b: std.bytes.Bytes| -> std.Ordering { std.bytes.cmp(a.view_of(), b.view_of()) })
+        found.append_move(move files)
+        folders.append_move(move below)
+        first = false
+        report.progress("${files_text(list.len() + found.len())} found")
+    }
+    while found.try_pop() is .Some(entry) { list.push(entry) }
+}
+
+/// Adds the files of one folder to `files` and its subfolders to `below`. Only the first folder may
+/// be a link.
+priv fn read_folder(folder: [u8], first: bool, mut files: Vec<Entry>, mut below: Vec<std.bytes.Bytes>) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_path_bytes(folder, first)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let names = std.bytes.Bytes.new()
+    while cursor.next(dir, mut names, 65_536)? is .Some(entry) {
+        let name = names.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let path = std.bytes.Bytes.with_capacity(folder.len() + 1 + name.len())
+        path.push_bytes(folder)
+        if !std.bytes.ends_with(folder, b"/") { path.push_byte('/') }
+        path.push_bytes(name)
+        let st = try { dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+            std.os.Errno { code } => {
+                // Either gone since the folder was opened, or closed for us: then the worker says why.
+                if code != std.os.ENOENT { files.push(Entry { path, found: .File { size: 0 } }) }
+                continue
+            },
+        }
+        let meta = std.sys.stat_meta(st)
+        match meta.kind {
+            .File => files.push(Entry { path, found: .File { size: meta.len } }),
+            .Dir => if is_in_cloud(st) { files.push(Entry { path, found: .CloudFolder }) } else { below.push(path) },
+            _ => (),
+        }
+    }
+}

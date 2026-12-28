@@ -1,0 +1,263 @@
+/// The walk, the workers and what the user sees.
+namespace stillopens
+
+/// Runs a shell script in the folder `dir`.
+priv fn shell(dir: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("/bin/sh")
+    command.cwd = dir.clone()
+    std.sys.arg(mut command, "-ec")
+    std.sys.arg(mut command, script)
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn silent(all: bool, json: bool) -> Report { Report { all, json, color: false, live: false, count: Count {} } }
+
+/// The list for `root`: one path per line, without the root, and what is special about it.
+priv fn walked(root: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let list: Vec<Entry> = []
+    let report = silent(false, false)
+    walk(root, mut list, mut report)
+    let out = ""
+    for entry in list {
+        out.push(display(entry.path.view_of()[root.len()..]))
+        match entry.found { .File { size } => out.push(" $size"), .CloudFolder => out.push(" cloud"), .Trouble { code } => out.push(" error $code") }
+        out.push("\n")
+    }
+    out
+}
+
+test "the walk finds everything once, in a fixed order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("walk")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        shell(dir, """
+            mkdir -p b/x a .hidden/deep empty/empty closed
+            printf 12345 > b/x/1.jpg; : > b/2; : > a/B; : > a/a; : > a/_; : > .hidden/deep/f; : > z; : > .z
+            : > "$$(printf 'line\\nbreak \\033[31m')"
+            ln -s . loop; ln -s b linked; ln -s nowhere dangling; ln -s ../.. a/up
+            mkfifo pipe.jpg
+            chmod 000 closed
+        """)?
+        let found = walked(dir)
+        shell(dir, "chmod 700 closed")?
+        assert found == "/.hidden/deep/f 0\n/a/B 0\n/a/_ 0\n/a/a 0\n/b/x/1.jpg 5\n/b/2 0\n/closed error 13\n/.z 0\n/line\\nbreak \\x1b[31m 0\n/z 0\n"
+
+        // A link is followed only when the user names it, and a `/` at the end changes nothing.
+        assert walked("$dir/linked") == "/x/1.jpg 5\n/2 0\n"
+        assert walked("$dir/linked/") == "x/1.jpg 5\n2 0\n"
+        assert walked("$dir/nothing") == " error 2\n"
+    }
+}
+
+test "paths longer than the system allows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("deep")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        shell(dir, """
+            name=$$(printf '%0100d' 7)
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45
+            do mkdir $$name; cd $$name; done
+            : > last.png
+        """)?
+        let list: Vec<Entry> = []
+        let report = silent(false, false)
+        walk(dir, mut list, mut report)
+        assert list.len() == 1
+        let path = list[0].path.view_of()
+        assert path.len() == dir.len() + 45 * 101 + 9
+        assert look_at(path, false) == Answer { kind: "", outcome: .Damaged, why: "the file is empty" }
+    }
+}
+
+test "any path survives the way to the worker on one line" {
+    let paths: [[u8]; 9] = [b"plain", b"", b"\\", b"\\n", b"a\nb\rc\\d\\\\", b"\\!", b"\xff\xfe\x00\x01", b"\n\n", b"\\\n"]
+    for path in paths {
+        let line = std.bytes.Bytes.new()
+        write_path(path, mut line)
+        assert std.bytes.eq(read_path(line.view_of()).view_of(), path)
+        for b in line.view_of() { assert b != '\n' && b != '\r' }
+        assert !std.bytes.starts_with(line.view_of(), READ_FIRST)
+    }
+}
+
+test "any answer survives the way back on one line" {
+    for why in ["", OTHER_TYPE, "3 of 40 files inside are damaged, first: word/document.xml"] {
+        for outcome in [Outcome.Good, .Damaged, .Skipped, .Error] {
+            let answer = Answer { kind: "zip", outcome, why: why.clone() }
+            assert Answer.parse(answer.line()) == .Some(answer)
+        }
+    }
+    let evil = Answer { kind: "zip", outcome: .Damaged, why: "first: a\nb\tc\x1b[31m\u{202e}" }
+    assert evil.line() == "zip\tD\tfirst: a\\nb\\tc\\x1b[31m\\u{202e}\n"
+    for line in ["", "\n", "zip\tG\t", "zip\tX\t\n", "zip\tG\n", "zip\tG\t\t\n", "blood trap\n"] { assert Answer.parse(line) == .None }
+}
+
+/// What the worker says about the file `name` in `dir`.
+priv fn looked(dir: str, name: str) -> str needs { std.os.Libc } { look_at("$dir/$name", false).line() }
+
+test "the worker looks at a file and what is beside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("look")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        shell(dir, """
+            : > empty.jpg; printf hello > text.zip; printf hello > notes.db; mkfifo pipe.jpg; mkdir folder.jpg
+            : > closed.jpg; chmod 000 closed.jpg
+            printf 'SQLite format 3\\0' > open.db; printf x > open.db-journal
+            printf 'SQLite format 3\\0' > done.db; printf '\\0x' > done.db-journal
+        """)?
+        assert looked(dir, "empty.jpg") == "\tD\tthe file is empty\n"
+        assert looked(dir, "text.zip") == "\tU\tit is really a text file\n"
+        assert looked(dir, "notes.db") == "\tS\tother type\n"
+        assert looked(dir, "closed.jpg") == "\tE\tno permission to open this file\n"
+        assert looked(dir, "missing.jpg") == "\tU\tmoved or deleted during the check\n"
+        assert looked(dir, "pipe.jpg").starts_with("\tE\tcan't open this file: ")
+        assert looked(dir, "folder.jpg").starts_with("\tE\tcan't open this file: ")
+        assert looked(dir, "open.db") == "sqlite\tU\ta change was not finished; open it once with its own app\n"
+        // This journal is finished, so the checker gets the database.
+        assert !looked(dir, "done.db").contains("a change")
+    }
+}
+
+test "the flag for files in the cloud" {
+    let st = provide { std.os.Libc } { std.os.stat_bytes("/")? }
+    assert !is_in_cloud(st)
+    // `st_flags` is at byte 116 on macOS. Linux has no such flag.
+    st.words[14] |= 0x4000_0000_0000_0000
+    assert is_in_cloud(st) == !std.os.linux()
+}
+
+/// A worker that crashes, hangs or loses its disk when the name of the file says so.
+priv fn fake_worker(dir: str) -> std.sys.Command {
+    let command = std.sys.command("/bin/sh")
+    command.cwd = dir.clone()
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, """
+        while IFS= read -r path; do
+            case $$path in
+            *trap*) exit 101 ;;
+            *signal*) kill -SEGV $$$$ ;;
+            *lost*) kill -BUS $$$$ ;;
+            *flaky*) case $$path in '\\!'*) ;; *) kill -BUS $$$$ ;; esac ;;
+            *hang*) sleep 60 ;;
+            *noise*) echo 'what is this'; continue ;;
+            *slow*) sleep 0.2 ;;
+            esac
+            printf 'jpeg\tD\t%s\n' "$${path##*/}"
+        done
+    """)
+    command
+}
+
+priv fn entry(path: str, found: Found) -> Entry { Entry { path: std.bytes.Bytes.from_vec(std.bytes.of_str(path)), found } }
+
+/// Lets fake workers check made-up files, and puts what the user would see on standard output.
+priv fn check_names(names: [str], jobs: u64) -> Stop
+needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let files: Vec<Entry> = []
+    for name in names { files.push(entry(name, .File { size: 0 })) }
+    files.push(entry("closed", .Trouble { code: std.os.EACCES }))
+    files.push(entry("away", .CloudFolder))
+    let signals = std.sys.Signals.open([.Hup])?
+    defer { let _ = try signals.close() }
+    let report = silent(true, false)
+    check_all(fake_worker("/"), files, jobs, signals, mut report)?
+}
+
+test "a worker that dies costs one file" {
+    let names = ["a", "slow1", "b", "trap", "c", "signal", "lost", "d", "flaky", "e", "noise", "f", "slow2", "trap2", "trap3", "g"]
+    let expected = """
+        damaged  a   a
+        damaged  slow1   slow1
+        damaged  b       b
+        skipped  trap    the checker failed on this file, please report it
+        damaged  c       c
+        skipped  signal   the checker failed on this file, please report it
+        error    lost     the disk can't read this file
+        damaged  d        d
+        damaged  flaky    \\!flaky
+        damaged  e        e
+        skipped  noise    the checker failed on this file, please report it
+        damaged  f        f
+        damaged  slow2    slow2
+        skipped  trap2    the checker failed on this file, please report it
+        skipped  trap3    the checker failed on this file, please report it
+        damaged  g        g
+        error    closed   no permission to open this folder
+        skipped  away     only in the cloud, not on this disk
+
+        """
+    for jobs in [1u64, 5] {
+        provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+            assert check_names(names, jobs)? == .Finished
+            assert std.sys.Stdio.Capture.stdout_text()? == expected
+        }
+    }
+}
+
+priv fn say(outcome: Outcome, why: str) -> Answer { Answer { kind: "", outcome, why: why.clone() } }
+
+test "the list and the summary look as promised" {
+    let report = silent(false, false)
+    report.hidden = "/home/me/Backup/".len()
+    report.add("/home/me/Backup/2019/trip/IMG_204.jpg", say(.Damaged, "picture data stops after 48% of the picture"))
+    report.add("/home/me/Backup/work/report.docx", say(.Damaged, "3 of 40 files inside are damaged, first: word/document.xml"))
+    for _ in 0..4809 { report.add("/home/me/Backup/x", say(.Good, "")) }
+    for _ in 0..179 { report.add("/home/me/Backup/x", say(.Skipped, OTHER_TYPE)) }
+    report.add("/home/me/Backup/x", say(.Skipped, "it is really a HEIC file"))
+    for _ in 0..20 { report.add("/home/me/Backup/x", say(.Skipped, LOCKED)) }
+    for _ in 0..12 { report.add("/home/me/Backup/x", say(.Skipped, IN_CLOUD)) }
+    report.add("/home/me/Backup/notes.db", say(.Damaged, "database page 12 is broken"))
+    provide { std.sys.Stdio.Capture } {
+        report.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == """
+            damaged  2019/trip/IMG_204.jpg   picture data stops after 48% of the picture
+            damaged  work/report.docx        3 of 40 files inside are damaged, first: word/document.xml
+            damaged  notes.db                database page 12 is broken
+
+            4,812 files checked, 3 damaged.
+            212 files not checked: 180 other types, 20 locked with a password, 12 only in the cloud. See them with --all.
+
+            """
+    }
+}
+
+test "the summary counts everything once" {
+    assert Count {}.text(false) == "0 files checked, 0 damaged.\n"
+    let count = Count {}
+    for answer in [say(.Good, ""), say(.Error, "the disk can't read this file"), say(.Skipped, OTHER_TYPE)] { count.add(answer) }
+    assert count.text(false) == "1 file checked, 0 damaged, 1 can't be read.\n1 file not checked: 1 other type. See it with --all.\n"
+    for why in [FAILED, "too big to unpack here", "2 of 3 files inside are locked with a password", "not readable, maybe locked with a password"] { count.add(say(.Skipped, why)) }
+    assert count.text(true) == "1 file checked, 0 damaged, 1 can't be read.\n5 files not checked: 1 other type, 2 locked with a password, 1 where the checker failed, 1 for other reasons.\n"
+    assert count.json() == "{\"summary\":{\"checked\":1,\"damaged\":0,\"errors\":1,\"skipped\":5,\"skipped_other_types\":1,\"skipped_locked\":2,\"skipped_only_in_cloud\":0,\"skipped_checker_failed\":1,\"skipped_other_reasons\":1}}\n"
+    assert number(0) == "0" && number(999) == "999" && number(1000) == "1,000" && number(1_002_003) == "1,002,003"
+}
+
+test "a name can't play tricks" {
+    assert display(b"a\x1b[2J\n\r\t\x07\x7f\xff\xc2\x9b.jpg") == "a\\x1b[2J\\n\\r\\t\\x07\\x7f\\xff\\u{009b}.jpg"
+    let report = silent(false, true)
+    report.add(b"a\x1b[2J\n\"\\\x7f\xff\xc2\x9b\xf0\x9f\x98\x80.jpg", Answer { kind: "jpeg", outcome: .Damaged, why: "first: \"\u{1b}\"" })
+    report.add(b"b", say(.Error, "the disk can't read this file"))
+    provide { std.sys.Stdio.Capture } {
+        report.flush()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"path\":\"a\\u001b[2J\\n\\\"\\\\\\u007f\\ufffd\\u009b\\ud83d\\ude00.jpg\",\"kind\":\"jpeg\",\"result\":\"damaged\",\"reason\":\"first: \\\"\\u001b\\\"\"}\n{\"path\":\"b\",\"kind\":null,\"result\":\"error\",\"reason\":\"the disk can't read this file\"}\n"
+    }
+}
+
+test "the progress line gives way to the list" {
+    let report = silent(false, false)
+    report.live = true
+    report.color = true
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        report.progress("10 of 20 files, 0 damaged")
+        report.progress("11 of 20 files, 0 damaged")
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        report.progress("12 files")
+        report.add("a", say(.Damaged, "the file is empty"))
+        report.flush()?
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r10 of 20 files, 0 damaged\r12 files                 \r        \r"
+        assert std.sys.Stdio.Capture.stdout_text()? == "\u{1b}[31mdamaged\u{1b}[0m  a   the file is empty\n"
+    }
+}

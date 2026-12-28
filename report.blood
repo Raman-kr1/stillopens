@@ -1,0 +1,204 @@
+/// Everything the user sees: the list, the progress line and the summary.
+namespace stillopens
+
+/// The widest path that moves the reasons of all later lines to the right.
+priv const WIDEST_COLUMN: u64 = 60
+
+/// How often the progress line changes, in nanoseconds.
+priv const PROGRESS_STEP: u64 = 100_000_000
+
+/// How many files there were of each sort.
+@derive(Copy)
+pub struct Count {
+    pub good: u64 = 0,
+    pub damaged: u64 = 0,
+    pub errors: u64 = 0,
+    pub other_types: u64 = 0,
+    pub locked: u64 = 0,
+    pub in_cloud: u64 = 0,
+    pub failed: u64 = 0,
+    pub other_reasons: u64 = 0,
+}
+
+pub fn Count.checked(c: Count) -> u64 { c.good + c.damaged }
+
+pub fn Count.skipped(c: Count) -> u64 { c.other_types + c.locked + c.in_cloud + c.failed + c.other_reasons }
+
+pub fn Count.add(mut c: Count, answer: Answer) {
+    match answer.outcome {
+        .Good => c.good += 1,
+        .Damaged => c.damaged += 1,
+        .Error => c.errors += 1,
+        .Skipped => if answer.why == OTHER_TYPE || answer.why.starts_with("it is really ") {
+            c.other_types += 1
+        } else if answer.why.contains(LOCKED) {
+            c.locked += 1
+        } else if answer.why == IN_CLOUD {
+            c.in_cloud += 1
+        } else if answer.why == FAILED {
+            c.failed += 1
+        } else {
+            c.other_reasons += 1
+        },
+    }
+}
+
+/// The last two lines for people. `all` says that the skipped files are listed already.
+pub fn Count.text(c: Count, all: bool) -> str {
+    let out = "${files_text(c.checked())} checked, ${number(c.damaged)} damaged"
+    if c.errors > 0 { out.push(", ${number(c.errors)} can't be read") }
+    out.push(".\n")
+    let skipped = c.skipped()
+    if skipped == 0 { return out }
+    let parts: Vec<str> = []
+    if c.other_types > 0 { parts.push("${number(c.other_types)} other type${if c.other_types == 1 { "" } else { "s" }}") }
+    if c.locked > 0 { parts.push("${number(c.locked)} locked with a password") }
+    if c.in_cloud > 0 { parts.push("${number(c.in_cloud)} only in the cloud") }
+    if c.failed > 0 { parts.push("${number(c.failed)} where the checker failed") }
+    if c.other_reasons > 0 { parts.push("${number(c.other_reasons)} for other reasons") }
+    out.push("${files_text(skipped)} not checked: ${std.text.join(parts, ", ")}.")
+    if !all { out.push(if skipped == 1 { " See it with --all." } else { " See them with --all." }) }
+    out.push("\n")
+    out
+}
+
+/// The last line for programs.
+pub fn Count.json(c: Count) -> str {
+    let w = std.json.Writer.new()
+    w.object({ mut w =>
+        w.field_object("summary", { mut w =>
+            w.field_u64("checked", c.checked())
+            w.field_u64("damaged", c.damaged)
+            w.field_u64("errors", c.errors)
+            w.field_u64("skipped", c.skipped())
+            w.field_u64("skipped_other_types", c.other_types)
+            w.field_u64("skipped_locked", c.locked)
+            w.field_u64("skipped_only_in_cloud", c.in_cloud)
+            w.field_u64("skipped_checker_failed", c.failed)
+            w.field_u64("skipped_other_reasons", c.other_reasons)
+        })
+    })
+    w.newline()
+    w.finish()
+}
+
+/// `1 file`, `2 files`, ...
+priv fn files_text(n: u64) -> str { "${number(n)} file${if n == 1 { "" } else { "s" }}" }
+
+/// `n` with a comma between groups of three digits.
+pub fn number(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let out = number(n / 1000)
+    out.push(",")
+    std.text.push_u64_pad_start(mut out, n % 1000, 3, std.text.Char('0'))
+    out
+}
+
+/// What to show, and what is on the screen already.
+pub struct Report {
+    /// List the skipped files too.
+    pub all: bool,
+    pub json: bool,
+    /// The bytes to leave out at the start of every path in the list for people.
+    pub hidden: u64 = 0,
+    pub color: bool,
+    /// Standard error is a terminal, so there is a progress line.
+    pub live: bool,
+    pub count: Count,
+    priv out: str = "",
+    priv listed: bool = false,
+    priv column: u64 = 0,
+    priv progress_len: u64 = 0,
+    priv progress_at: u64 = 0,
+}
+
+pub fn Report.new(all: bool, json: bool) -> Report needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    Report {
+        all,
+        json,
+        color: std.sys.Stdio.is_tty(1) && std.sys.ColorMode.Auto.is_enabled(1),
+        live: std.sys.Stdio.is_tty(2),
+        count: Count {},
+    }
+}
+
+/// Counts the answer for `path`, and puts it on the list when the user wants to see it.
+pub fn Report.add(mut r: Report, path: [u8], answer: Answer) {
+    r.count.add(answer)
+    if answer.outcome == .Good || answer.outcome == .Skipped && !r.all { return }
+    let line = if r.json { json_line(path, answer) } else { r.text_line(path, answer) }
+    r.out.push(line)
+    r.listed = true
+}
+
+priv fn Report.text_line(mut r: Report, path: [u8], answer: Answer) -> str {
+    let (label, color): (str, str) = match answer.outcome {
+        .Damaged => ("damaged", "\x1b[31m"),
+        .Error => ("error", "\x1b[33m"),
+        _ => ("skipped", "\x1b[2m"),
+    }
+    let shown = display(path[if r.hidden < path.len() { r.hidden } else { 0 }..])
+    let width = std.text.str_width(shown)
+    if width > r.column && width <= WIDEST_COLUMN { r.column = width }
+    let out = if r.color { "$color$label\x1b[0m" } else { label.clone() }
+    out.push(std.text.repeat(" ", 9 - label.len()))
+    out.push(shown)
+    out.push(std.text.repeat(" ", 3 + r.column.saturating_sub(width)))
+    out.push(answer.why)
+    out.push("\n")
+    out
+}
+
+/// A path as text that can't move the cursor, change colours, or start a new line.
+pub fn display(path: [u8]) -> str { std.text.escape_term_hazards(std.path.OsPath.from_bytes(path).display_safe()) }
+
+/// One object on one line, all ASCII, so that a name can't do anything to a terminal here either.
+priv fn json_line(path: [u8], answer: Answer) -> str {
+    let ascii = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    let w = std.json.Writer.new()
+    w.object({ mut w =>
+        w.key("path")
+        w.str_with(std.text.from_utf8_lossy(path), ascii)
+        w.key("kind")
+        if answer.kind == "" { w.null() } else { w.str(answer.kind) }
+        w.field_str("result", match answer.outcome { .Damaged => "damaged", .Error => "error", _ => "skipped" })
+        w.key("reason")
+        w.str_with(answer.why, ascii)
+    })
+    w.newline()
+    w.finish()
+}
+
+/// Writes what `add` collected.
+pub fn Report.flush(mut r: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if r.out.len() == 0 { return }
+    r.clear_progress()
+    std.sys.Stdio.write_out(r.out)?
+    r.out.clear()
+}
+
+/// Writes the summary, below an empty line when there is a list above it.
+pub fn Report.finish(mut r: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    r.clear_progress()
+    if !r.json && r.listed { r.out.push("\n") }
+    r.out.push(if r.json { r.count.json() } else { r.count.text(r.all) })
+    r.flush()?
+}
+
+/// Shows `text` as the progress line, but not more than ten times a second.
+pub fn Report.progress(mut r: Report, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !r.live { return }
+    let now = std.sys.Clock.now()
+    if r.progress_len > 0 && now - r.progress_at < PROGRESS_STEP { return }
+    let rest = r.progress_len.saturating_sub(text.len())
+    let _ = try std.sys.Stdio.write_err_bytes("\r$text${std.text.repeat(" ", rest)}")
+    r.progress_len = text.len()
+    r.progress_at = now
+}
+
+/// Takes the progress line off the screen.
+pub fn Report.clear_progress(mut r: Report) needs { std.sys.Stdio } {
+    if r.progress_len == 0 { return }
+    let _ = try std.sys.Stdio.write_err_bytes("\r${std.text.repeat(" ", r.progress_len)}\r")
+    r.progress_len = 0
+}

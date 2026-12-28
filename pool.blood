@@ -1,0 +1,152 @@
+/// The worker processes: who checks which file, how long it may take, and what happens when a
+/// worker dies.
+namespace stillopens
+
+/// The answer for a file whose check crashed or never ended.
+pub const FAILED: str = "the checker failed on this file, please report it"
+
+/// The signal for a mapped file whose data can't be read.
+priv const SIGBUS: u8 = if std.os.linux() { 7 } else { 10 }
+
+/// The nanoseconds a worker gets for a file of `size` bytes: a minute, and one second for every 2 MB.
+pub fn patience(size: u64) -> u64 { (60 + size / 2_000_000) * 1_000_000_000 }
+
+/// Why the collecting of answers ended.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    /// Every file has its answer.
+    Finished,
+    /// The user or the system asked the program to stop.
+    Signal { signal: std.sys.Signal },
+    /// No worker is left, because none can be started.
+    NoWorkers,
+}
+
+/// Checks `files` with `jobs` copies of the program `command` starts, and gives `report` every
+/// answer in the order of the list, as soon as all before it are there. Stops early when `signals`
+/// has one.
+pub fn check_all(command: std.sys.Command, files: [Entry], jobs: u64, signals: std.sys.SignalWatcher, mut report: Report) -> Stop
+needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.sync.Channel.unbounded<(u64, Answer)>()
+    defer std.sync.Channel.release(move results)
+    let (stop, troubles) = scope {
+        let workers = fork {
+            defer results.close()
+            std.tasks.run_workers<Option<std.sys.IoError>>(jobs, |_| serve(command, files, next, results))
+        }
+        let stop = try collect(files, results, signals, mut report)
+        // Nobody waits for the rest after a signal, or when the output is closed.
+        if !(stop is .Ok(.Finished)) { std.tasks.scope_token().cancel() }
+        (stop, workers.join_ok())
+    }
+    if stop is .Ok(.NoWorkers) {
+        for trouble in move troubles { if trouble is .Some(e) { fail e } }
+    }
+    stop?
+}
+
+/// Passes the answers on to `report` in the order of `files`.
+priv fn collect(files: [Entry], results: std.sync.Channel<(u64, Answer)>, signals: std.sys.SignalWatcher, mut report: Report) -> Stop
+needs { std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let early = std.Map.new<u64, Answer>()
+    let done: u64 = 0
+    while done < files.len() {
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            // Show also what is known about files behind the one that everything waits for.
+            for at in done..files.len() {
+                if early.remove(at) is .Some(answer) { report.add(files[at].path.view_of(), answer) }
+            }
+            report.flush()?
+            return .Signal { signal }
+        }
+        match move results.recv_timeout(100_000_000) {
+            .Ok(first) => {
+                let batch: Vec<(u64, Answer)> = [move first]
+                let _ = results.drain(mut batch)
+                for (at, answer) in move batch { early.insert(at, answer) }
+            },
+            .Err(why) => if why == .Closed { return .NoWorkers },
+        }
+        while early.remove(done) is .Some(answer) {
+            report.add(files[done].path.view_of(), answer)
+            done += 1
+        }
+        report.flush()?
+        let damaged = report.count.damaged
+        report.progress("${number(done)} of ${number(files.len())} files, ${number(damaged)} damaged")
+    }
+    .Finished
+}
+
+/// Checks one file after another until none is left. Returns the error when no worker can be started.
+priv fn serve(command: std.sys.Command, files: [Entry], next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> Option<std.sys.IoError>
+needs { std.sys.Process } {
+    try {
+        while !std.tasks.scope_cancelled() && serve_until_lost(command, files, next, results)? {}
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// Checks files with one new worker. Returns whether it was lost, so that another one has to go on.
+priv fn serve_until_lost(command: std.sys.Command, files: [Entry], next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> bool
+needs { std.sys.Process } fails { std.sys.IoError } {
+    let worker = start(command)?
+    defer std.sys.IoChild.abort(move worker)
+    while !std.tasks.scope_cancelled() {
+        let at = next.fetch_add(1, .Relaxed)
+        if at >= files.len() { break }
+        let path = files[at].path.view_of()
+        let (answer, lost): (Answer, bool) = match files[at].found {
+            .CloudFolder => (Answer.of("", .Unchecked { why: IN_CLOUD }), false),
+            .Trouble { code } => (Answer.trouble(code, "folder"), false),
+            .File { size } => match ask(mut worker, path, false, patience(size)) {
+                .Ok(answer) => (answer, false),
+                .Err(signal) => (if signal == SIGBUS { second_look(command, path, size) } else { failed() }, true),
+            },
+        }
+        let _ = results.send((at, answer))
+        if lost { return true }
+    }
+    false
+}
+
+/// Looks again at a file whose data was not there during the check: either the disk can't read it,
+/// or another program made it shorter. Reading all of it first tells which.
+priv fn second_look(command: std.sys.Command, path: [u8], size: u64) -> Answer needs { std.sys.Process } {
+    let answer = try {
+        let worker = start(command)?
+        defer std.sys.IoChild.abort(move worker)
+        ask(mut worker, path, true, patience(size))
+    } catch { std.sys.IoError { .. } => .Err(0) }
+    match answer {
+        .Ok(a) => a,
+        .Err(signal) => if signal == SIGBUS { Answer.trouble(std.os.EIO, "file") } else { failed() },
+    }
+}
+
+priv fn failed() -> Answer { Answer.of("", .Unchecked { why: FAILED }) }
+
+priv fn start(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// The worker's answer for `path`, or the signal that ended the worker: 0 when it needed more than
+/// `limit` nanoseconds or ended in another way.
+priv fn ask(mut worker: std.sys.IoChild, path: [u8], read_first: bool, limit: u64) -> Result<Answer, u8> {
+    let line = std.bytes.Bytes.new()
+    if read_first { line.push_str(READ_FIRST) }
+    write_path(path, mut line)
+    line.push_byte('\n')
+    let answer: Option<Answer> = try {
+        worker.write_all(line.view_of())?
+        line.clear()
+        while !std.bytes.ends_with(line.view_of(), b"\n") {
+            if worker.read_stdout_within(mut line, limit)? == 0 { break }
+        }
+        Answer.parse(line.to_str() ?? "")
+    } catch { std.sys.IoError { .. } => .None }
+    if answer is .Some(a) { return .Ok(a) }
+    let end = try { worker.wait_within(1_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+    .Err(if end is .Some(.Signal { number }) { number } else { 0 })
+}

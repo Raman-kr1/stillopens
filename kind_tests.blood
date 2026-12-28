@@ -1,0 +1,189 @@
+/// Names against content: which files are checked, and what the others are called.
+namespace stillopens
+
+priv fn verdict_of(name: str, data: [u8]) -> str {
+    match decide(name, data) {
+        .Check { kind } => "check ${kind.name()}",
+        .Done { verdict } => match verdict {
+            .Good => "good",
+            .Damaged { why } => "damaged: $why",
+            .Unchecked { why } => "unchecked: $why",
+        },
+    }
+}
+
+/// `bytes`, then enough of a pattern that is neither text nor zeros to make a file of 600 bytes.
+priv fn padded(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(600)
+    out.push_bytes(bytes)
+    while out.len() < 600 { out.push_byte(0x81) }
+    out
+}
+
+test "content decides, whatever the name says" {
+    let samples: [([u8], str); 13] = [
+        (b"\xff\xd8\xff\xe0", "jpeg"), (b"\x89PNG\r\n\x1a\n", "png"), (b"GIF89a", "gif"), (b"GIF87a", "gif"),
+        (b"RIFF\x00\x00\x00\x00WEBP", "webp"), (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"%PDF-1.7", "pdf"),
+        (b"fLaC", "flac"), (b"SQLite format 3\x00", "sqlite"), (b"\x1f\x8b\x08", "gzip"), (b"\xfd7zXZ\x00", "xz"),
+        (b"\x28\xb5\x2f\xfd", "zstd"),
+    ]
+    for (start, kind) in samples {
+        for name in ["a.jpg", "a.zip", "a.db", "a", "._a.jpg", "a.txt"] {
+            assert verdict_of(name, start) == "check $kind"
+        }
+    }
+    let tar = std.bytes.Bytes.zeroed(512)
+    tar.copy_from_str(257, "ustar", 0, 5)
+    assert verdict_of("a", tar.view_of()) == "check tar"
+}
+
+test "a known name with unknown content" {
+    let names: [str; 23] = [
+        "jpg", "jpeg", "png", "gif", "webp", "zip", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "jar",
+        "pdf", "flac", "sqlite", "sqlite3", "gz", "tgz", "xz", "zst", "tar",
+    ]
+    let garbage = padded(b"\x81\x82\x83")
+    let zeros = std.bytes.Bytes.zeroed(3_000_000)
+    for ending in names {
+        for name in ["a.$ending", "A.B.${std.text.upper(ending)}"] {
+            let sqlite = ending.starts_with("sqlite")
+            assert verdict_of(name, []) == if sqlite { "unchecked: the file is empty, as a new database is" } else { "damaged: the file is empty" }
+            assert verdict_of(name, zeros.view_of()) == "damaged: the file is full of zeros"
+            assert verdict_of(name, garbage.view_of()) == if ending == "tar" { "unchecked: other type" }
+                else if sqlite { "unchecked: not readable, maybe locked with a password" }
+                else { "damaged: the beginning of the file is damaged" }
+        }
+    }
+}
+
+test "other names promise nothing" {
+    let zeros = std.bytes.Bytes.zeroed(5000)
+    for name in ["a.db", "a.txt", "a", "a.jpg.part", ".jpg", "a.sqlite-wal", "a.sqlite-shm", "a.sqlite-journal", "Icon\r", "jpg", "._a.jpg", "~$$a.docx"] {
+        assert verdict_of(name, []) == "unchecked: other type"
+        assert verdict_of(name, zeros.view_of()) == "unchecked: other type"
+        assert verdict_of(name, b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X") == "unchecked: other type"
+        assert verdict_of(name, b"hello") == "unchecked: other type"
+    }
+}
+
+test "one byte that is not zero is not a file of zeros" {
+    for at in [0u64, 1, 65_535, 65_536, 1_500_000, 2_999_999] {
+        let data = std.bytes.Bytes.zeroed(3_000_000)
+        data.set(at, 0x81)
+        assert verdict_of("a.jpg", data.view_of()) == "damaged: the beginning of the file is damaged"
+    }
+    assert verdict_of("a.jpg", [0u8]) == "damaged: the file is full of zeros"
+}
+
+test "an empty tar archive is only zeros" {
+    assert verdict_of("a.tar", std.bytes.Bytes.zeroed(10_240).view_of()) == "unchecked: an empty archive, or its content is lost"
+}
+
+test "well-known other types with a wrong name are not damaged" {
+    let samples: [([u8], str); 25] = [
+        (b"\x00\x00\x00\x18ftypheic", "a HEIC file"), (b"\x00\x00\x00\x18ftypmif1", "a HEIF file"),
+        (b"\x00\x00\x00\x18ftypavif", "an AVIF file"), (b"\x00\x00\x00\x18ftypisom", "an MP4 file"),
+        (b"\x00\x00\x00\x18ftypqt  ", "a QuickTime film"), (b"II*\x00", "a TIFF file"), (b"MM\x00*", "a TIFF file"),
+        (b"BM\x99\x99\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00", "a BMP file"),
+        (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "an old Office file"),
+        (b"<!DOCTYPE html>\n", "a web page"), (b"\r\n <HTML>", "a web page"), (b"\xef\xbb\xbf<html>", "a web page"),
+        (b"RIFF\x99\x99\x99\x99WAVEfmt ", "a WAV file"), (b"RIFF\x99\x99\x99\x99AVI LIST", "an AVI film"),
+        (b"RIFF\x99\x99\x99\x99ACONanih", "a RIFF file"), (b"ID3\x04\x00\x00\x00\x00\x00\x0a", "an MP3 file"),
+        (b"\xff\xfb\x90\x64", "an MP3 file"), (b"OggS", "an Ogg file"), (b"Rar!\x1a\x07", "a RAR archive"),
+        (b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (b"BZh91AY", "a bzip2 file"), (b"\xff\xfeh\x00i\x00", "a text file"),
+        (b"MZ\x90\x00", "a Windows program"), (b"PK\x07\x08PK\x03\x04", "a part of a split archive"), (b"%!PS-Adobe-3.0", "a PostScript file"),
+    ]
+    for (start, what) in samples {
+        let data = padded(start)
+        for name in ["a.jpg", "a.docx", "a.pdf", "a.gz", "a.sqlite"] {
+            assert verdict_of(name, data.view_of()) == "unchecked: it is really $what"
+        }
+        assert verdict_of("a.tar", data.view_of()) == "unchecked: other type"
+        assert verdict_of("a.dat", data.view_of()) == "unchecked: other type"
+    }
+    for text in ["x", "Not found\n", "version https://git-lfs.github.com/spec/v1\n", "Übergröße\t1\r\n", std.text.repeat("ü", 9000)] {
+        assert verdict_of("a.zip", text) == "unchecked: it is really a text file"
+    }
+}
+
+test "a PDF may have a few bytes in front" {
+    for junk in [1u64, 500, 1019] {
+        let data = padded([])
+        data.resize(junk, 0x81)
+        data.push_str("%PDF-1.4\n")
+        assert verdict_of("a.pdf", data.view_of()) == "check pdf"
+        assert verdict_of("a.txt", data.view_of()) == "unchecked: other type"
+    }
+    let late = std.bytes.Bytes.new()
+    late.resize(1020, 0x81)
+    late.push_str("%PDF-1.4\n")
+    assert verdict_of("a.pdf", late.view_of()) == "damaged: the beginning of the file is damaged"
+    assert verdict_of("a.pdf", "%PDG-1.4\n1 0 obj\n<<>>\nendobj\n") == "damaged: the beginning of the file is damaged"
+}
+
+test "a FLAC file may start with an ID3 tag" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"ID3\x03\x00\x00\x00\x00\x02\x01")
+    data.resize(10 + 257, 0)
+    data.push_str("fLaC")
+    assert verdict_of("a.flac", data.view_of()) == "check flac"
+    assert verdict_of("a", data.view_of()) == "check flac"
+    assert verdict_of("a.flac", data.view_range(0, data.len() - 1)) == "unchecked: it is really an MP3 file"
+    // The size in the tag points far behind the end.
+    assert verdict_of("a.flac", b"ID3\x03\x00\x00\xff\xff\xff\xff") == "unchecked: it is really an MP3 file"
+}
+
+test "locked files are not damaged" {
+    let office = padded(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    for letter in b"EncryptedPackage" { office.push_byte(letter); office.push_byte(0) }
+    assert verdict_of("a.docx", office.view_of()) == "unchecked: locked with a password"
+    assert verdict_of("a.pdf", office.view_of()) == "unchecked: it is really an old Office file"
+
+    // A database header whose first 16 bytes are broken, but not the small numbers behind them.
+    let base = padded([])
+    base.copy_from_slice(21, b"\x40\x20\x20", 0, 3)
+    base.copy_from_slice(44, b"\x00\x00\x00\x04", 0, 4)
+    base.copy_from_slice(56, b"\x00\x00\x00\x01", 0, 4)
+    assert verdict_of("a.sqlite", base.view_of()) == "damaged: the beginning of the file is damaged"
+    base.set(44, 0x81)
+    assert verdict_of("a.sqlite", base.view_of()) == "unchecked: not readable, maybe locked with a password"
+    let start_lost = padded(std.bytes.Bytes.zeroed(512).view_of())
+    assert verdict_of("a.sqlite", start_lost.view_of()) == "damaged: the beginning of the file is damaged"
+}
+
+test "an archive may have something in front, or be the last part of a split one" {
+    let end = b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x10\x00\x00\x00\x20\x00\x00\x00\x00\x00"
+    for start in ["#!/bin/sh\n", "MZ\u{1}\u{2}", "\u{1}\u{2}"] {
+        let data = padded(start)
+        data.push_bytes(end)
+        assert verdict_of("a.jar", data.view_of()) == "check zip"
+        assert verdict_of("a.jpg", data.view_of()) != "check zip"
+        data.set(604, 3)
+        assert verdict_of("a.zip", data.view_of()) == "unchecked: it is really a part of a split archive"
+        assert verdict_of("a.zip", data.view_range(0, data.len() - 1)) != "unchecked: it is really a part of a split archive"
+    }
+    let office = padded(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    office.push_bytes(end)
+    assert verdict_of("a.docx", office.view_of()) == "unchecked: it is really an old Office file"
+}
+
+test "files that wait in the cloud" {
+    assert verdict_of(".IMG_1.jpg.icloud", b"bplist00") == "unchecked: only in the cloud, not on this disk"
+    assert verdict_of("a.icloud", b"bplist00") == "unchecked: other type"
+}
+
+test "a zstd file may start with a skippable frame" {
+    assert verdict_of("a.zst", b"\x50\x2a\x4d\x18\x04\x00\x00\x00") == "check zstd"
+    assert verdict_of("a.lz4", b"\x50\x2a\x4d\x18\x04\x00\x00\x00") == "unchecked: other type"
+}
+
+test "short content never traps" {
+    let start = b"\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99"
+    for first in 0u64..256 {
+        for len in 1u64..start.len() {
+            let data = std.bytes.Bytes.from_vec(std.slice.to_vec(start[0..len]))
+            data.set(0, first.to_u8())
+            for name in ["a.sqlite", "a.zip", "a.pdf", "a.flac", "a.tar", "a.webp", "a.zst"] { assert verdict_of(name, data.view_of()) != "" }
+        }
+    }
+}

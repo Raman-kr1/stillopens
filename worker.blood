@@ -1,27 +1,142 @@
+/// The worker: a copy of this program that reads one path per line and answers each with one line.
+/// Every file is checked here, so a crash or an endless loop costs that one file and not the run.
 namespace stillopens
 
-priv fn map_or_empty(path: str) -> std.ReadMap needs { std.sys.Fs } {
-    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
-}
+/// In front of a path: read the whole file once before the check. No written path starts like this.
+pub const READ_FIRST: str = "\\!"
 
-/// Checks one file and says so on one line: `kind TAB letter TAB why`. The letter is `G`ood,
-/// `D`amaged, `U`nchecked, `S`kipped (not a type we know) or `E`rror (can't be read).
-pub fn check_path(path: str) -> str needs { std.sys.Fs } {
-    let map: std.ReadMap = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { e => return "-\tE\t${e.kind}" }
-    defer { let _ = try map.close() }
-    let data: [u8] = map.view_of()
-    let .Some(kind) = kind_of(data) else { return "-\tS\t" }
-    let wal: std.ReadMap = if kind == .Sqlite { map_or_empty("$path-wal") } else { std.ReadMap.empty() }
-    defer { let _ = try wal.close() }
-    match check(kind, data, wal.view_of()) {
-        .Good => "$kind\tG\t",
-        .Damaged { why } => "$kind\tD\t$why",
-        .Unchecked { why } => "$kind\tU\t$why",
+/// macOS sets this flag on a file or folder whose content is only in the cloud. Opening it would
+/// download it.
+priv const SF_DATALESS: u32 = 0x4000_0000
+
+pub fn is_in_cloud(st: std.sys.CStat) -> bool { std.sys.stat_flags(st) & SF_DATALESS != 0 }
+
+/// `path` on one line, whatever bytes it holds.
+pub fn write_path(path: [u8], mut out: std.bytes.Bytes) {
+    for b in path {
+        match b {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push_byte(b),
+        }
     }
 }
 
-/// Reads one path per line from standard input and answers each with one line.
-pub fn work() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
-    let paths = std.io.StdinLineReader.new(std.io.Options.default())
-    while paths.next_line()? is .Some(path) { std.sys.Stdio.write_out("${check_path(path)}\n")? }
+/// The path `write_path` wrote. A `\` in front of any other byte stands for itself.
+pub fn read_path(line: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let at: u64 = 0
+    while at < line.len() {
+        let next: u8 = if line[at] == '\\' && at + 1 < line.len() { line[at + 1] } else { 0 }
+        let byte: Option<u8> = match next { '\\' => .Some('\\'), 'n' => .Some('\n'), 'r' => .Some('\r'), _ => .None }
+        out.push_byte(byte ?? line[at])
+        at += if byte is .Some(_) { 2 } else { 1 }
+    }
+    out
+}
+
+/// Answers every path on standard input until it ends.
+pub fn work() needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.io.TooLong } {
+    let requests = std.io.StdinLineReader.new(std.io.Options.default())
+    while requests.next_line_bytes()? is .Some(line) {
+        let read_first = std.bytes.starts_with(line, READ_FIRST)
+        let path = read_path(line[if read_first { READ_FIRST.len() } else { 0 }..])
+        std.sys.Stdio.write_out(look_at(path.view_of(), read_first).line())?
+    }
+}
+
+/// Checks the file at `path`.
+priv fn look_at(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } {
+    try { look_into(path, read_first)? } catch { std.os.Errno { code } => Answer.trouble(code, "file") }
+}
+
+priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } fails { std.os.Errno } {
+    let st = stat_file(path)?
+    if is_in_cloud(st) { return Answer.of("", .Unchecked { why: IN_CLOUD }) }
+    let map = map_file(path, read_first)?
+    defer { let _ = try map.close() }
+    let data: [u8] = map.view_of()
+    let kind: Kind = match decide(name_of(path), data) {
+        .Check { kind } => kind,
+        .Done { verdict } => return Answer.of("", verdict),
+    }
+    let verdict = if kind == .Sqlite { check_database(path, data)? } else { check(kind, data, []) }
+    // Another program is writing this file, so what looks broken can be half of a change.
+    if verdict is .Damaged { .. } && !same(st, stat_file(path)?) {
+        return Answer.of(kind.name(), .Unchecked { why: "another program changed it during the check" })
+    }
+    Answer.of(kind.name(), verdict)
+}
+
+/// Checks a database together with the files SQLite keeps beside it.
+priv fn check_database(path: [u8], data: [u8]) -> Verdict needs { std.os.Libc } fails { std.os.Errno } {
+    let journal = map_beside(path, "-journal")?
+    defer { let _ = try journal.close() }
+    // SQLite clears the first byte when a change is finished but the file stays.
+    if journal.view_of().len() > 0 && journal.view_of()[0] != 0 {
+        return .Unchecked { why: "a change was not finished; open it once with its own app" }
+    }
+    let wal = map_beside(path, "-wal")?
+    defer { let _ = try wal.close() }
+    check(.Sqlite, data, wal.view_of())
+}
+
+/// The content of the file at `path` plus `ending`, empty when there is none.
+priv fn map_beside(path: [u8], ending: str) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let full = std.bytes.Bytes.from_vec(std.slice.to_vec(path))
+    full.push_str(ending)
+    try { map_file(full.view_of(), false)? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { std.ReadMap.empty() } else { fail std.os.Errno { code } },
+    }
+}
+
+/// Maps the file read-only. After `read_first`, a bad place on the disk is an error here instead of
+/// a crash in the middle of the check.
+priv fn map_file(path: [u8], read_first: bool) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = open_file(path)?
+    defer std.os.close_quiet(move fd)
+    if read_first {
+        let part = std.bytes.Bytes.new()
+        while part.read_from_fd(fd, 1_048_576)? > 0 { part.clear() }
+    }
+    std.os.mmap_ro_fd(fd.borrow(), std.sys.stat_meta(fd.fstat()?).len)?
+}
+
+priv fn stat_file(path: [u8]) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.stat_bytes(path)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENAMETOOLONG { fail std.os.Errno { code } }
+            let folder = open_folder_of(path)?
+            defer std.os.DirFd.close_quiet(move folder)
+            folder.fstatat_bytes(name_of(path), 0)?
+        },
+    }
+}
+
+priv fn open_file(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    // Without O_NONBLOCK, a pipe that took the place of the file would block for ever.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK
+    try { std.os.open_bytes(path, flags, 0)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENAMETOOLONG { fail std.os.Errno { code } }
+            let folder = open_folder_of(path)?
+            defer std.os.DirFd.close_quiet(move folder)
+            folder.open_at_bytes(name_of(path), flags, 0)?
+        },
+    }
+}
+
+/// The folder of a `path` that is too long for the system. Only a path with a `/` can be.
+priv fn open_folder_of(path: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.open_path_bytes(path[..path.len() - name_of(path).len()], true)?
+}
+
+priv fn name_of(path: [u8]) -> [u8] {
+    match std.bytes.rfind_byte(path, '/') { .Some(at) => path[at + 1..], .None => path }
+}
+
+priv fn same(before: std.sys.CStat, after: std.sys.CStat) -> bool {
+    let (a, b) = (std.sys.stat_meta(before), std.sys.stat_meta(after))
+    a.len == b.len && a.modified == b.modified && a.inode == b.inode
 }
