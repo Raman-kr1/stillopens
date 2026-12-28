@@ -153,6 +153,8 @@ priv fn Report.text_line(mut r: Report, path: [u8], answer: Answer) -> str {
 pub fn display(path: [u8]) -> str { std.text.escape_term_hazards(std.path.OsPath.from_bytes(path).display_safe()) }
 
 /// One object on one line, all ASCII, so that a name can't do anything to a terminal here either.
+// ponytail: a name that is not UTF-8 (Linux only) loses its odd bytes. Add a field with the bytes when
+// a program needs to open such a file.
 priv fn json_line(path: [u8], answer: Answer) -> str {
     let ascii = std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
     let w = std.json.Writer.new()

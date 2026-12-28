@@ -1,4 +1,5 @@
-/// The walk, the workers and what the user sees.
+/// The walk, the workers and what the user sees. Run these as a normal user: root may open what
+/// `chmod 000` closes.
 namespace stillopens
 
 /// Runs a shell script in the folder `dir`.

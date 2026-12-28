@@ -70,6 +70,7 @@ priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } 
 }
 
 /// Checks a database together with the files SQLite keeps beside it.
+// ponytail: for a link to a database it looks beside the link, not beside the database.
 priv fn check_database(path: [u8], data: [u8]) -> Verdict needs { std.os.Libc } fails { std.os.Errno } {
     let .Some(journal) = map_beside(path, "-journal")? else { return .Unchecked { why: IN_CLOUD } }
     defer { let _ = try journal.close() }

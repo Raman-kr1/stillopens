@@ -42,6 +42,8 @@ pub fn walk(root: [u8], mut list: Vec<Entry>, mut report: Report) needs { std.os
 
 /// Adds the files of one folder to `files` and its subfolders to `below`. Only the first folder may
 /// be a link.
+// ponytail: opens every folder by its whole path, so 1,000 folders inside each other with long names
+// take half a minute. Keep the folder above open when that matters.
 priv fn read_folder(folder: [u8], first: bool, mut files: Vec<Entry>, mut below: Vec<std.bytes.Bytes>) needs { std.os.Libc } fails { std.os.Errno } {
     let dir = std.os.DirFd.open_path_bytes(folder, first)?
     defer std.os.DirFd.close_quiet(move dir)
