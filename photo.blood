@@ -219,8 +219,8 @@ priv fn Picture.read_scan(mut picture: Picture, segment: [u8]) -> Scan fails { B
 }
 
 /// Does the data from `start` to the end marker at `end` hold whole rows of units, just not as many as the
-/// header says? Some scanners write the header before they know the height; readers of PDF files put up with
-/// five times too much, and with too little. `before` units came before `start`.
+/// header says? Some scanners write the header before they know the height, and PDF readers show such pictures
+/// if the number is too small, or at least five times too large. `before` units came before `start`.
 priv fn Picture.has_whole_rows(picture: Picture, data: [u8], start: u64, end: u64, before: u64, scan: Scan) -> bool {
     if !scan.whole || picture.height == 0 { return false }
     let unit = scan.unit[0..scan.size]
@@ -350,6 +350,7 @@ priv fn judge(data: [u8], cut: str) -> stillopens.Verdict {
     }
 }
 
+/// Reads all of `data`, a JPEG file or a JPEG picture from inside another file.
 pub fn check(data: [u8]) -> stillopens.Verdict {
     // In a PDF, a few other bytes can come first. Further in it would only be the small preview.
     let limit = std.num.min(data.len(), 100)
