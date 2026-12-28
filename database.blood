@@ -30,6 +30,7 @@ priv struct Walk {
     priv mapped: bool
     /// By page number: `USED`, `BROKEN`.
     priv marks: Vec<u8>
+    /// Something is on a page after the end of the file.
     priv missing: bool = false
     /// The free list, the maps or the header's facts about them are wrong. Reading works without them.
     priv lists_broken: bool = false
@@ -70,10 +71,7 @@ priv fn map_page(w: Walk, n: u64) -> u64 {
 /// Takes page `n` for the one place that uses it. False if that can't be: there is no such page, or
 /// it has another use already. `kind` and `parent` are what the map must say about it.
 priv fn claim(mut w: Walk, pages: Pages, n: u64, kind: u8, parent: u64) -> bool {
-    if n > w.count && !w.stated {
-        w.missing = true
-        return true
-    }
+    if n > w.count && !w.stated { w.missing = true }
     if n == 0 || n > w.count || n == w.lock || w.marks[n] & USED != 0 { return false }
     if w.mapped {
         let map = map_page(w, n)
@@ -121,18 +119,21 @@ priv fn only_zeros(d: [u8], from: u64) -> bool {
 
 /// Checks a whole database. `wal` is the content of the `-wal` file beside it, or empty.
 pub fn check(data: [u8], wal: [u8]) -> stillopens.Verdict {
+    // This keeps nine bytes for each page: a mark and an offset.
+    let most = stillopens.MAX_UNPACKED / 9
     // Every page of a database takes at least four bytes: its number in the page that names it.
-    let newer = read_wal(wal, std.num.min((data.len() + wal.len()) / 4, stillopens.MAX_UNPACKED / 9))
+    let newer = read_wal(wal, std.num.min((data.len() + wal.len()) / 4, most))
     let alone = newer.count == 0
-    let found = check_pages(data, wal, move newer)
+    let found = check_pages(data, wal, move newer, most)
     // A backup can catch the two files at different times.
-    if !alone && found is .Damaged { .. } && check_pages(data, [], Newer { count: 0, size: 0, at: [] }) is .Good {
+    if !alone && found is .Damaged { .. } && check_pages(data, [], Newer { at: [], size: 0, count: 0 }, most) is .Good {
         return .Damaged { why: "the database and its -wal file do not fit together" }
     }
     found
 }
 
-priv fn check_pages(data: [u8], wal: [u8], move newer: Newer) -> stillopens.Verdict {
+/// Checks a database with the changes that `newer` found in `wal`. Gives up at more than `most` pages.
+priv fn check_pages(data: [u8], wal: [u8], move newer: Newer, most: u64) -> stillopens.Verdict {
     let first: [u8] = if newer.at.len() > 1 && newer.at[1] != 0 { wal[newer.at[1]..] } else { data }
     if first.len() < 100 { return .Damaged { why: "the end of the file is missing" } }
     let reserved = first[20].to_u64()
@@ -153,7 +154,7 @@ priv fn check_pages(data: [u8], wal: [u8], move newer: Newer) -> stillopens.Verd
     if !stated { count = there }
     if count > there { return .Damaged { why: "the end of the file is missing (${count - there} of $count pages)" } }
     if count == 0 || count > (data.len() + wal.len()) / 4 { return .Damaged { why: "the end of the file is missing" } }
-    if count > stillopens.MAX_UNPACKED / 9 { return .Unchecked { why: "too big to unpack here" } }
+    if count > most { return .Unchecked { why: "too big to unpack here" } }
 
     let pages = Pages { data, wal, newer: newer.at, size }
     let w = Walk {
@@ -202,12 +203,12 @@ priv fn verdict(w: Walk, pages: Pages) -> stillopens.Verdict {
             if first_lost == 0 { first_lost = n }
         }
     }
+    if w.missing { return .Damaged { why: "the end of the file is missing" } }
     if broken > 0 {
         if pages.newer.is_empty() && only_zeros(pages.data, (last_broken - 1) * pages.size) { return .Damaged { why: "the rest of the file is only zeros" } }
         if broken == 1 { return .Damaged { why: "database page $first_broken is broken" } }
         return .Damaged { why: "$broken pages of the database are broken, first: page $first_broken" }
     }
-    if w.missing { return .Damaged { why: "the end of the file is missing" } }
     if w.lists_broken { return .Damaged { why: "an internal list of pages is broken, the database still opens" } }
     if lost == 1 { return .Damaged { why: "database page $first_lost is lost, the database still opens" } }
     if lost > 1 { return .Damaged { why: "$lost pages are lost, first: page $first_lost; the database still opens" } }

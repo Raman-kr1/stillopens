@@ -16,9 +16,7 @@ priv struct Tree {
 /// Checks a whole table or index. Its first page is claimed already.
 priv fn check_tree(mut w: Walk, pages: Pages, root: Root) {
     let tree = Tree { root, todo: [Visit { page: root.page, from: root.from, depth: 0, low: std.i64.MIN, high: std.i64.MAX }] }
-    while tree.todo.len() > 0 {
-        let v = tree.todo[tree.todo.len() - 1]
-        tree.todo.truncate(tree.todo.len() - 1)
+    while tree.todo.try_pop() is .Some(v) {
         let .Some(page) = page_at(pages, v.page) else { w.missing = true; continue }
         if !check_page(mut w, pages, page[..w.usable], v, mut tree) { mark_broken(mut w, v.page) }
     }
@@ -121,7 +119,7 @@ priv fn check_cells(mut w: Walk, pages: Pages, page: [u8], v: Visit, l: Layout, 
             if local > most { local = least }
         }
         let end = at + local + if local < total { 4 } else { 0 }
-        if end > usable || w.sizes[start] != 0 { return false }
+        if end > usable { return false }
         w.sizes[start] = (std.num.max(end, start + 4) - start).to_u16()
         if total > 0 {
             let more: u64 = if local < total { std.bytes.load_u32_be(page, end - 4).to_u64() } else { 0 }
@@ -141,7 +139,7 @@ priv fn covered(mut w: Walk, page: [u8], l: Layout) -> bool {
         if block < l.content || block > usable - 4 { return false }
         let next = std.bytes.load_u16_be(page, block).to_u64()
         let size = std.bytes.load_u16_be(page, block + 2).to_u64()
-        if size < 4 || size > usable - block || w.sizes[block] != 0 { return false }
+        if size < 4 || size > usable - block { return false }
         if next != 0 && next < block + size + 4 { return false }
         w.sizes[block] = size.to_u16()
         parts += 1
@@ -166,8 +164,6 @@ priv fn covered(mut w: Walk, page: [u8], l: Layout) -> bool {
 /// Adds the pages below a sound page to `tree.todo`, the last one first, so that they are read in
 /// order. False if one of them can't be there.
 priv fn push_below(mut w: Walk, pages: Pages, page: [u8], v: Visit, l: Layout, mut tree: Tree) -> bool {
-    // SQLite itself refuses to go deeper.
-    if v.depth == 19 { return false }
     let fine = true
     let child = std.bytes.load_u32_be(page, l.head + 8).to_u64()
     let high = v.high
@@ -276,7 +272,7 @@ priv fn read_entry(mut w: Walk, row: [u8], owner: u64) -> bool {
             if !index && !is_word(name, b"table", w.encoding) { return is_word(name, b"view", w.encoding) || is_word(name, b"trigger", w.encoding) }
         }
         if column == 3 {
-            if kind == 7 || kind > 9 || value < end && row[value] >= 0x80 { return false }
+            if kind == 7 || kind > 9 { return false }
             let page: u64 = if kind == 9 { 1 } else { 0 }
             for i in value..end { page = (page << 8) | row[i].to_u64() }
             // A virtual table has no pages of its own.

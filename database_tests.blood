@@ -1,0 +1,375 @@
+namespace stillopens.database
+
+/// Made by testdata/database/make.sh.
+priv const NAMES: [str; 10] = ["plain", "branch", "reserved", "utf16le", "utf16be", "mapped", "columns", "longname", "old", "log"]
+
+/// Reads a test file; `blood test` runs in the package's folder.
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/database/$name")? }
+
+priv fn put_u32(mut d: Vec<u8>, at: u64, value: u32) {
+    for i in 0..4 { d[at + i] = (value >> (24 - 8 * i).to_u32() & 0xff).to_u8() }
+}
+
+priv fn put_u16(mut d: Vec<u8>, at: u64, value: u64) {
+    d[at] = (value >> 8).to_u8()
+    d[at + 1] = (value & 0xff).to_u8()
+}
+
+/// What the checker says about the database `name` with some of its bytes changed.
+priv fn after(name: str, changes: [(u64, u8)]) -> stillopens.Verdict needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = load(name)?
+    for (at, value) in changes { d[at] = value }
+    check(d, [])
+}
+
+priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+
+priv fn unchecked(why: str) -> stillopens.Verdict { .Unchecked { why: why.clone() } }
+
+test "healthy databases are good" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let d = load("$name.sqlite")?
+            assert check(d, []) == .Good
+        }
+    }
+}
+
+test "every shorter copy is noticed" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let d = load("$name.sqlite")?
+            for n in 0..d.len() { assert check(d[..n], []) != .Good }
+        }
+    }
+}
+
+test "a changed byte never stops the checker and is noticed where a page describes itself" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let d = load("$name.sqlite")?
+            for i in 0..d.len() {
+                let page = i / 512 * 512
+                let head = page + if page == 0 { 100 } else { 0 }
+                let kind = d[head]
+                let end = head + if kind < 10 { 12 } else { 8 } + 2 * std.bytes.load_u16_be(d, head + 3).to_u64()
+                let facts = (kind == 2 || kind == 5 || kind == 10 || kind == 13) && i >= head && i < end
+                for change in [0xffu8, 0x01, 0x80] {
+                    if !facts && change != 0xff { break }
+                    d[i] = d[i] ^ change
+                    let found = check(d, [])
+                    d[i] = d[i] ^ change
+                    assert !facts || found != .Good
+                }
+            }
+        }
+    }
+}
+
+test "extra bytes at the end do no harm" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let d = load("$name.sqlite")?
+            for i in 0..2000u64 {
+                d.push((i & 0xff).to_u8())
+                assert i % 100 != 0 || check(d, []) == .Good
+            }
+        }
+    }
+}
+
+test "very old databases don't say how many pages they have" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let d = load("$name.sqlite")?
+            let whole = d.len()
+            // The number is there, but an old version of SQLite changed the file later.
+            put_u32(mut d, 24, 77)
+            put_u32(mut d, 28, 2)
+            assert check(d, []) == .Good
+            put_u32(mut d, 28, 0)
+            for _ in 0..1100 { d.push(0) }
+            assert check(d, []) == .Good
+            for n in 1..=whole / 512 { assert check(d[..512 * n - 1], []) != .Good }
+        }
+        assert check(load("plain.sqlite")?[..0], []) == damaged("the end of the file is missing")
+    }
+}
+
+test "page numbers beyond the end are no trouble in very old databases" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        put_u32(mut d, 28, 0)
+        // The first page of table t: its number gets 8 bytes, 7 of them from the text after it.
+        let row = std.bytes.find(d, 0, d.len(), b"tablett")
+        d[row - 2] = 6
+        d[row - 1] -= 14
+        assert check(d, []) == damaged("the end of the file is missing")
+        // The list of tables says page 12, which is there, but the -wal file says that there are 9.
+        let d = load("log.sqlite")?
+        put_u32(mut d, 28, 0)
+        for _ in 0..3 * 512 { d.push(0) }
+        d[std.bytes.find(d, 0, d.len(), b"tablett") + 7] = 12
+        assert check(d, load("log.sqlite-wal")?) == damaged("the end of the file is missing")
+    }
+}
+
+test "pages can have 65536 bytes" {
+    let d = Vec.filled<u8>(65536, 0)
+    d[17] = 1
+    d[18] = 1
+    d[19] = 1
+    d[21] = 64
+    d[22] = 32
+    d[23] = 32
+    d[31] = 1
+    d[100] = 13
+    assert check(d, []) == .Good
+    d[107] = 1
+    assert check(d, []) == damaged("database page 1 is broken")
+}
+
+test "finished changes in the -wal file count" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        let wal = load("log.sqlite-wal")?
+        // Page 9 is one of the pages that the file has a newer copy of.
+        d[8 * 512] = 0
+        assert check(d, []) == damaged("database page 9 is broken")
+        assert check(d, wal) == .Good
+        // The change ends with the second page.
+        assert check(d, wal[..32 + 2 * 536]) == .Good
+        assert check(d, wal[..32 + 2 * 536 - 1]) != .Good
+    }
+}
+
+/// Adds a record to a -wal file: the new content of page `n`, and the size of the database if a
+/// change ends here.
+priv fn record(mut wal: Vec<u8>, n: u32, size: u32, page: [u8]) {
+    let at = wal.len()
+    let big = wal[3] & 1 != 0
+    for _ in 0..24 { wal.push(0) }
+    for b in page { wal.push(b) }
+    put_u32(mut wal, at, n)
+    put_u32(mut wal, at + 4, size)
+    for i in 0..8 { wal[at + 8 + i] = wal[16 + i] }
+    let before = sum_at(wal, if at == 32 { 24 } else { at - 520 })
+    let (a, b) = wal_sum(wal[at + 24..], big, wal_sum(wal[at..at + 8], big, before))
+    put_u32(mut wal, at + 16, a)
+    put_u32(mut wal, at + 20, b)
+}
+
+test "a change without an end doesn't count" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        d[8 * 512] = 0
+        let wal = load("log.sqlite-wal")?
+        wal.truncate(32 + 2 * 536)
+        record(mut wal, 3, 0, Vec.filled<u8>(512, 0))
+        assert check(d, wal) == .Good
+        record(mut wal, 5, 9, Vec.filled<u8>(512, 0))
+        assert check(d, wal) == damaged("2 pages of the database are broken, first: page 3")
+    }
+}
+
+test "some computers write numbers the other way around" {
+    assert wal_sum(b"\x00\x00\x00\x01\x00\x00\x00\x02", true, (0, 0)) == (1, 3)
+    assert wal_sum(b"\x01\x00\x00\x00\x02\x00\x00\x00", false, (0, 0)) == (1, 3)
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        d[8 * 512] = 0
+        let real = load("log.sqlite-wal")?
+        let wal = load("log.sqlite-wal")?
+        wal.truncate(32)
+        wal[3] = wal[3] | 1
+        let (a, b) = wal_sum(wal[..24], true, (0, 0))
+        put_u32(mut wal, 24, a)
+        put_u32(mut wal, 28, b)
+        for at in [32u64, 32 + 536] { record(mut wal, std.bytes.load_u32_be(real, at), std.bytes.load_u32_be(real, at + 4), real[at + 24..at + 536]) }
+        assert check(d, wal) == .Good
+    }
+}
+
+test "the rest of a -wal file does no harm" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        let wal = load("log.sqlite-wal")?
+        for i in 0..wal.len() / 8 { assert check(d, wal[..8 * i]) == .Good }
+        // Nobody can tell a damaged newer page from remains: SQLite goes on without it.
+        for i in 0..32 + 3 * 536 {
+            wal[i] = wal[i] ^ 0xff
+            assert check(d, wal) == .Good
+            wal[i] = wal[i] ^ 0xff
+        }
+    }
+}
+
+test "a -wal file can belong to another database" {
+    provide { std.sys.Host } {
+        let wal = load("log.sqlite-wal")?
+        assert check(load("mapped.sqlite")?, wal) == damaged("the database and its -wal file do not fit together")
+        let d = load("log.sqlite")?
+        d[16] = 4
+        assert check(d, wal) == unchecked("its -wal file belongs to another database")
+    }
+}
+
+test "some databases can't be checked" {
+    provide { std.sys.Host } {
+        assert after("plain.sqlite", [(19, 3)])? == unchecked("made by a newer version of SQLite")
+        assert after("plain.sqlite", [(47, 5)])? == unchecked("made by a newer version of SQLite")
+        let d = load("plain.sqlite")?
+        assert check_pages(d, [], Newer { at: [], size: 0, count: 0 }, 25) == unchecked("too big to unpack here")
+        // With a password only the start is readable, and each page keeps some bytes for a check value.
+        d[20] = 32
+        for i in 24..d.len() { d[i] = (i * i % 251).to_u8() }
+        assert check(d, []) == unchecked("locked with a password")
+    }
+}
+
+test "the reason says what is broken" {
+    provide { std.sys.Host } {
+        let d = load("plain.sqlite")?
+        assert check(d[..20 * 512 + 100], []) == damaged("the end of the file is missing (6 of 26 pages)")
+        assert check(d[..99], []) == damaged("the end of the file is missing")
+        assert after("plain.sqlite", [(16, 3)])? == damaged("the start of the database is broken")
+        assert after("plain.sqlite", [(6 * 512, 0)])? == damaged("database page 7 is broken")
+        assert after("plain.sqlite", [(6 * 512, 0), (9 * 512, 0)])? == damaged("2 pages of the database are broken, first: page 7")
+        for i in 9 * 512..d.len() { d[i] = 0 }
+        assert check(d, []) == damaged("the rest of the file is only zeros")
+    }
+}
+
+test "damage that doesn't stop SQLite is still damage" {
+    provide { std.sys.Host } {
+        let lists = damaged("an internal list of pages is broken, the database still opens")
+        // How many free pages there are, a word about maps in a database without them, the highest
+        // first page of a table, what a map says about page 4.
+        assert after("plain.sqlite", [(39, 5)])? == lists
+        assert after("plain.sqlite", [(67, 1)])? == lists
+        assert after("mapped.sqlite", [(55, 3)])? == lists
+        assert after("mapped.sqlite", [(512 + 5, 4)])? == lists
+        let d = load("plain.sqlite")?
+        for _ in 0..512 { d.push(0) }
+        put_u32(mut d, 28, 27)
+        assert check(d, []) == damaged("database page 27 is lost, the database still opens")
+        for _ in 0..512 { d.push(0) }
+        put_u32(mut d, 28, 28)
+        assert check(d, []) == damaged("2 pages are lost, first: page 27; the database still opens")
+    }
+}
+
+/// The number of the first page that the list of tables of a small database has beside `sql`.
+priv fn first_page(d: [u8], sql: [u8]) -> u64 { std.bytes.find(d, 0, d.len(), sql) - 1 }
+
+/// Where cell `i` of page `n` starts.
+priv fn cell(d: [u8], n: u64, i: u64) -> u64 {
+    let page = (n - 1) * 512
+    page + std.bytes.load_u16_be(d, page + if d[page] < 10 { 12 } else { 8 } + 2 * i).to_u64()
+}
+
+/// Makes page `n` a page with two pages below it: `left` has the rows up to number `last`.
+priv fn two_below(mut d: Vec<u8>, n: u64, left: u8, last: u8, right: u8) {
+    let page = (n - 1) * 512
+    for i in page..page + 512 { d[i] = 0 }
+    d[page] = 5
+    d[page + 4] = 1
+    put_u16(mut d, page + 5, 507)
+    d[page + 11] = right
+    put_u16(mut d, page + 12, 507)
+    d[page + 510] = left
+    d[page + 511] = last
+}
+
+test "rows are in order" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        let first = cell(d, 3, 0) - 1024
+        put_u16(mut d, 1032, cell(d, 3, 1) - 1024)
+        put_u16(mut d, 1034, first)
+        assert check(d, []) == damaged("database page 3 is broken")
+        // Page 2 says that page 3 has the rows up to 28, and page 4 the ones after that.
+        let below = cell(load("log.sqlite")?, 2, 0) + 4
+        assert after("log.sqlite", [(below, 27)])? == damaged("database page 3 is broken")
+        assert after("log.sqlite", [(below, 29)])? == damaged("database page 4 is broken")
+    }
+}
+
+test "the columns of a row fill it" {
+    provide { std.sys.Host } {
+        // The text in the first row of page 3 gets a letter less.
+        let kind = cell(load("log.sqlite")?, 3, 0) + 4
+        assert after("log.sqlite", [(kind, load("log.sqlite")?[kind] - 2)])? == damaged("database page 3 is broken")
+    }
+}
+
+test "all ways down a table have the same length" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        for _ in 0..512 { d.push(0) }
+        put_u32(mut d, 28, 10)
+        two_below(mut d, 2, 3, 28, 10)
+        two_below(mut d, 10, 4, 56, 5)
+        assert check(d, []) == damaged("database page 10 is broken")
+    }
+}
+
+test "only an empty table has a page without rows" {
+    provide { std.sys.Host } {
+        let d = load("log.sqlite")?
+        // Page 5 is the last one with rows.
+        for i in 4 * 512 + 1..5 * 512 { d[i] = 0 }
+        put_u16(mut d, 4 * 512 + 5, 512)
+        assert check(d, []) == damaged("database page 5 is broken")
+    }
+}
+
+test "each page has one use" {
+    provide { std.sys.Host } {
+        let d = load("branch.sqlite")?
+        d[first_page(d, b"CREATE TABLE b(")] = 2
+        assert check(d, []) == damaged("database page 4 is broken")
+        // A row that goes on after its end.
+        assert after("columns.sqlite", [(12 * 512 + 3, 2)])? == damaged("database page 13 is broken")
+        // A table on the pages of an index, and the other way around.
+        let d = load("reserved.sqlite")?
+        d[first_page(d, b"CREATE TABLE")] = 3
+        d[first_page(d, b"CREATE INDEX")] = 2
+        assert check(d, []) == damaged("2 pages of the database are broken, first: page 2")
+    }
+}
+
+test "free places in a page are in order" {
+    provide { std.sys.Host } {
+        let d = load("plain.sqlite")?
+        // Page 11 has three. The second becomes the first.
+        let page = 10 * 512
+        let one = std.bytes.load_u16_be(d, page + 1).to_u64()
+        let two = std.bytes.load_u16_be(d, page + one).to_u64()
+        let three = std.bytes.load_u16_be(d, page + two).to_u64()
+        put_u16(mut d, page + 1, two)
+        put_u16(mut d, page + two, one)
+        put_u16(mut d, page + one, three)
+        assert check(d, []) == damaged("database page 11 is broken")
+    }
+}
+
+test "big databases have a map every few pages" {
+    provide { std.sys.Host } {
+        let d = load("mapped.sqlite")?
+        // With 512 bytes a map has room for 102 pages, so page 105 is the second one. All new pages are free.
+        while d.len() < 110 * 512 { d.push(0) }
+        put_u32(mut d, 28, 110)
+        let free = (std.bytes.load_u32_be(d, 32).to_u64() - 1) * 512
+        for n in 22..=110u64 {
+            if n == 105 { continue }
+            d[if n < 105 { 512 + 5 * (n - 3) } else { 104 * 512 + 5 * (n - 106) }] = 2
+            d[39] += 1
+            d[free + 7] += 1
+            d[free + 4 + 4 * d[free + 7].to_u64() + 3] = n.to_u8()
+        }
+        assert check(d, []) == .Good
+        d[104 * 512] = 1
+        assert check(d, []) != .Good
+    }
+}
