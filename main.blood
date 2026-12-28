@@ -75,7 +75,8 @@ fails { cli.Usage, std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     std.sys.arg(mut command, "--worker")
 
-    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    // Not SIGHUP: watching it would undo `nohup`. When the terminal closes, the workers end by themselves.
+    let signals = std.sys.Signals.open([.Int, .Term])?
     let stop = {
         defer { let _ = try signals.close() }
         check_all(command, files, std.num.min(jobs, files.len()), signals, mut report)?

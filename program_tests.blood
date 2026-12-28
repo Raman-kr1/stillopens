@@ -153,6 +153,15 @@ priv fn fake_worker(dir: str) -> std.sys.Command {
 
 priv fn entry(path: str, found: Found) -> Entry { Entry { path: std.bytes.Bytes.from_vec(std.bytes.of_str(path)), found } }
 
+test "an endless check ends at its time limit" {
+    provide { std.sys.SystemProcess } {
+        let worker = start(fake_worker("/"))?
+        defer std.sys.IoChild.abort(move worker)
+        assert ask(mut worker, b"a", false, 10_000_000_000) == .Ok(Answer { kind: "jpeg", outcome: .Damaged, why: "a" })
+        assert ask(mut worker, b"hang", false, 200_000_000) == .Err(0)
+    }
+}
+
 /// Lets fake workers check made-up files, and puts what the user would see on standard output.
 priv fn check_names(names: [str], jobs: u64) -> Stop
 needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
