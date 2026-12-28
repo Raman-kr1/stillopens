@@ -1,3 +1,196 @@
 namespace stillopens.sound
 
-pub fn check(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+/// FLAC: every block of sound has its own checksum, and the file knows how much sound it holds and
+/// the MD5 of all of it. The sound is unpacked block by block and not kept.
+pub fn check(data: [u8]) -> stillopens.Verdict {
+    let cut: stillopens.Verdict = .Damaged { why: if ends_in_zeros(data) { "the rest of the file is only zeros" } else { "the end of the file is missing" } }
+    let broken: stillopens.Verdict = .Damaged { why: if ends_in_zeros(data) { "the rest of the file is only zeros" } else { "sound data is damaged" } }
+    let at = tag_size(data)
+    if at > data.len() || data.len() - at < 42 { return cut }
+    if !std.bytes.eq(data[at..at + 4], b"fLaC") { return .Unchecked { why: "no FLAC sound behind the tag" } }
+
+    // The first block describes the sound. `flac` also compares the frame sizes and the length in
+    // it, which old programs get wrong; without them it takes every block that is whole.
+    if data[at + 4] & 127 != 0 || std.bytes.load_u24_be(data, at + 5) != 34 { return broken }
+    let head = data[at + 8..at + 42].to_vec()
+    let digest = data[at + 26..at + 42]
+    let total = std.bytes.load_u64_be(data, at + 18) & 0xf_ffff_ffff
+    for i in 4u64..10 { head[i] = 0 }
+    head[13] &= 0xf0
+    for i in 14u64..18 { head[i] = 0 }
+    let decoder = try { flac.Decoder.from_streaminfo(head.view_of())? } catch {
+        e => return if e == .Unsupported { .Unchecked { why: "an unknown kind of FLAC" } } else { broken },
+    }
+    let last = data[at + 4] >= 128
+    at += 42
+    while !last {
+        if data.len() - at < 4 { return cut }
+        let size = std.bytes.load_u24_be(data, at + 1).to_u64()
+        if data[at] & 127 == 127 { return broken }
+        last = data[at] >= 128
+        if size > data.len() - at - 4 { return cut }
+        at += 4 + size
+    }
+
+    // Twice the size of a block that is not packed at all.
+    let largest = decoder.max_frame_bytes() * 2 + 1024
+    // ponytail: the work may be 1 GiB plus 64 times the size of the file, wrong tries included. Only
+    // hours of pure silence need more, and files made to waste time.
+    let tries_left = (stillopens.MAX_UNPACKED + 64 * data.len()) / decoder.max_frame_bytes()
+    let wanted = total * (decoder.max_frame_bytes() / std.bytes.load_u16_be(head.view_of(), 2).to_u64())
+    let pcm: Vec<u8> = []
+    let sum = Md5 {}
+    while if total != 0 { sum.size < wanted } else { !is_end(data[at..]) } {
+        let rest = data[at..std.num.min<u64>(data.len(), at + largest)]
+        let size = unpack_block(rest, mut decoder, mut pcm, mut tries_left)
+        if size == 0 {
+            if tries_left == 0 { return .Unchecked { why: "too big to unpack here" } }
+            return match try decoder.decode_frame_into(rest, mut pcm) {
+                .Err(.Truncated) => cut,
+                .Err(.Unsupported) => .Unchecked { why: "the kind of sound changes inside the file" },
+                _ => broken,
+            }
+        }
+        at += size
+        sum.add(pcm.view_of())
+    }
+    if std.bytes.eq(digest, ZEROS[0..16]) || std.bytes.eq(sum.finish().view_of(), digest) { .Good }
+    else { .Damaged { why: "sound data is damaged, the sound still plays" } }
+}
+
+/// Unpacks the block at the start of `rest` and returns its size, or zero if no whole block is there.
+/// FLAC does not write down where a block ends, so this tries likely places.
+priv fn unpack_block(rest: [u8], mut decoder: flac.Decoder, mut pcm: Vec<u8>, mut tries_left: u64) -> u64 {
+    // The next block starts with the same two bytes, but quiet sound can contain them many times.
+    let size: u64 = 0
+    for _ in 0u64..8 {
+        if size == rest.len() || tries_left == 0 { break }
+        tries_left -= 1
+        size = std.bytes.find(rest, size + 1, rest.len(), rest[0..std.num.min<u64>(2, rest.len())])
+        if is_block(rest[0..size], mut decoder, mut pcm) { return size }
+    }
+    // The checksum over a whole block is zero, because it includes the block's own checksum.
+    let crc: u16 = 0
+    size = 0
+    for b in rest {
+        crc = (crc << 8) ^ CRC16[((crc >> 8).to_u8() ^ b).to_u64()]
+        size += 1
+        if crc != 0 { continue }
+        if tries_left == 0 { break }
+        tries_left -= 1
+        if is_block(rest[0..size], mut decoder, mut pcm) { return size }
+    }
+    0
+}
+
+priv fn is_block(packet: [u8], mut decoder: flac.Decoder, mut pcm: Vec<u8>) -> bool {
+    (try decoder.decode_frame_into(packet, mut pcm)) is .Ok
+}
+
+priv const ZEROS: [u8; 64] = [0; 64]
+
+priv fn ends_in_zeros(data: [u8]) -> bool { data.len() >= 64 && std.bytes.eq(data[data.len() - 64..], ZEROS) }
+
+/// Size of an ID3 tag in front of the sound.
+priv fn tag_size(data: [u8]) -> u64 {
+    if data.len() < 10 || !std.bytes.starts_with(data, b"ID3") { return 0 }
+    let size: u64 = if data[5] & 0x10 != 0 { 20 } else { 10 }
+    size + ((data[6] & 127).to_u64() << 21) + ((data[7] & 127).to_u64() << 14) + ((data[8] & 127).to_u64() << 7) + (data[9] & 127).to_u64()
+}
+
+/// Sound of unknown length goes on to the end of the file or to a tag there.
+priv fn is_end(rest: [u8]) -> bool { rest.len() == 0 || std.bytes.starts_with(rest, b"TAG") || std.bytes.starts_with(rest, b"APETAGEX") }
+
+priv fn crc16_table() -> [u16; 256] {
+    let table: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        let crc = i.to_u16() << 8
+        for _ in 0u64..8 { crc = (crc << 1) ^ if crc >= 0x8000 { 0x8005 } else { 0 } }
+        table[i] = crc
+    }
+    table
+}
+
+priv const CRC16: [u16; 256] = crc16_table()
+
+/// MD5 of data that comes in pieces; `std.crypto.md5` needs all of it at once.
+priv struct Md5 {
+    state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]
+    rest: Vec<u8> = []
+    size: u64 = 0
+}
+
+priv fn Md5.add(mut m: Md5, data: [u8]) {
+    m.size += data.len()
+    m.rest.push_bytes(data)
+    let whole = m.rest.len() - m.rest.len() % 64
+    let at: u64 = 0
+    while at < whole { mix(mut m.state, m.rest.view_of()[at..at + 64]); at += 64 }
+    for i in whole..m.rest.len() { m.rest[i - whole] = m.rest[i] }
+    m.rest.truncate(m.rest.len() - whole)
+}
+
+priv fn Md5.finish(mut m: Md5) -> Vec<u8> {
+    let bits = m.size.wrapping_mul(8)
+    let end: Vec<u8> = [0x80]
+    while (m.rest.len() + end.len()) % 64 != 56 { end.push(0) }
+    end.push_u64_le(bits)
+    m.add(end.view_of())
+    let out: Vec<u8> = []
+    for word in m.state { out.push_u32_le(word) }
+    out
+}
+
+@overflow(wrap)
+priv fn mix(mut state: [u32; 4], block: [u8]) {
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    for i in 0u64..4 {
+        a = step(a, b, d ^ (b & (c ^ d)), block, i * 4, i * 4, 7)
+        d = step(d, a, c ^ (a & (b ^ c)), block, i * 4 + 1, i * 4 + 1, 12)
+        c = step(c, d, b ^ (d & (a ^ b)), block, i * 4 + 2, i * 4 + 2, 17)
+        b = step(b, c, a ^ (c & (d ^ a)), block, i * 4 + 3, i * 4 + 3, 22)
+    }
+    for i in 4u64..8 {
+        a = step(a, b, c ^ (d & (b ^ c)), block, i * 4 + 1, i * 4, 5)
+        d = step(d, a, b ^ (c & (a ^ b)), block, i * 4 + 6, i * 4 + 1, 9)
+        c = step(c, d, a ^ (b & (d ^ a)), block, i * 4 + 11, i * 4 + 2, 14)
+        b = step(b, c, d ^ (a & (c ^ d)), block, i * 4, i * 4 + 3, 20)
+    }
+    for i in 8u64..12 {
+        a = step(a, b, b ^ c ^ d, block, i * 12 + 5, i * 4, 4)
+        d = step(d, a, a ^ b ^ c, block, i * 12 + 8, i * 4 + 1, 11)
+        c = step(c, d, d ^ a ^ b, block, i * 12 + 11, i * 4 + 2, 16)
+        b = step(b, c, c ^ d ^ a, block, i * 12 + 14, i * 4 + 3, 23)
+    }
+    for i in 12u64..16 {
+        a = step(a, b, c ^ (b | ~d), block, i * 28, i * 4, 6)
+        d = step(d, a, b ^ (a | ~c), block, i * 28 + 7, i * 4 + 1, 10)
+        c = step(c, d, a ^ (d | ~b), block, i * 28 + 14, i * 4 + 2, 15)
+        b = step(b, c, d ^ (c | ~a), block, i * 28 + 21, i * 4 + 3, 21)
+    }
+    state[0] += a
+    state[1] += b
+    state[2] += c
+    state[3] += d
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step(a: u32, b: u32, mixed: u32, block: [u8], word: u64, i: u64, turn: u32) -> u32 {
+    b + (a + mixed + SINES[i] + std.bytes.load_u32_le(block, word % 16 * 4)).rotate_left(turn)
+}
+
+/// The first 32 bits after the point of |sin(1)|, |sin(2)| and so on up to |sin(64)|.
+priv const SINES: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
