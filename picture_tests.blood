@@ -1,0 +1,280 @@
+namespace stillopens.picture
+
+priv const PNG: [str; 4] = ["plain.png", "animation.png", "extras.png", "apple.png"]
+priv const GIF: [str; 2] = ["plain.gif", "animation.gif"]
+priv const WEBP: [str; 4] = ["lossy.webp", "lossless.webp", "shaded.webp", "animation.webp"]
+
+/// Reads a test file; `blood test` runs in the package's folder. testdata/picture/make.sh made them.
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/picture/$name")? }
+
+priv fn check(name: str, data: [u8]) -> stillopens.Verdict {
+    if name.ends_with(".png") { check_png(data) } else if name.ends_with(".gif") { check_gif(data) } else { check_webp(data) }
+}
+
+priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+priv fn unchecked(why: str) -> stillopens.Verdict { .Unchecked { why: why.clone() } }
+
+/// `data` with `more` put in at `at`.
+priv fn insert(data: [u8], at: u64, more: [u8]) -> Vec<u8> {
+    let out = data[..at].to_vec()
+    out.push_bytes(more)
+    out.push_bytes(data[at..])
+    out
+}
+
+/// How many bytes from `from` on can change without being noticed. No change may stop the checker.
+priv fn unnoticed(name: str, from: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = load(name)?
+    let n: u64 = 0
+    for at in from..data.len() {
+        let old = data[at]
+        data[at] = old ^ (1 << (at % 8).to_u8())
+        if check(name, data) == .Good { n += 1 }
+        data[at] = old
+    }
+    n
+}
+
+test "healthy pictures are good" {
+    provide { std.sys.Host } {
+        for names in [PNG[..], GIF[..], WEBP[..]] { for name in names { assert check(name, load(name)?) == .Good } }
+    }
+}
+
+test "a picture that stops early is not good" {
+    provide { std.sys.Host } {
+        for names in [PNG[..], GIF[..], WEBP[..]] {
+            for name in names {
+                let data = load(name)?
+                for n in 0..data.len() {
+                    // A GIF does not say how many pictures it has, and the last pixel of each one comes a few
+                    // bytes before its end.
+                    if name == "plain.gif" && n >= 148 { continue }
+                    if name == "animation.gif" && ((n >= 175 && n <= 178) || (n >= 321 && n <= 324) || n >= 461) { continue }
+                    // The last byte only makes the length even.
+                    if name == "lossless.webp" && n == 129 { continue }
+                    if check(name, data[..n]) == .Good { std.test.fail_msg("$name is good after $n of ${data.len()} bytes") }
+                }
+            }
+        }
+    }
+}
+
+test "a copy that stopped and left zeros is recognised" {
+    provide { std.sys.Host } {
+        for names in [PNG[..], GIF[..], WEBP[..]] {
+            for name in names {
+                let data = load(name)?
+                for i in data.len() / 2..data.len() { data[i] = 0 }
+                assert check(name, data) == damaged("the rest of the file is only zeros")
+            }
+        }
+    }
+}
+
+test "every changed byte of a PNG is noticed" {
+    provide { std.sys.Host } {
+        // The first eight bytes only say that it is a PNG; `kind_of` reads them.
+        for name in PNG { assert unnoticed(name, 8)? == 0 }
+    }
+}
+
+test "changed bytes of a GIF or WebP never stop the checker" {
+    provide { std.sys.Host } {
+        // There are no checksums, so a change is noticed only when the picture no longer works out.
+        // Most of the others show a wrong color. The numbers are what works today.
+        for (name, most) in [("plain.gif", 69u64), ("animation.gif", 196), ("lossy.webp", 217), ("lossless.webp", 53), ("shaded.webp", 156), ("animation.webp", 376)] {
+            assert unnoticed(name, 0)? <= most
+        }
+    }
+}
+
+// PNG
+
+priv fn part(name: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out.view_of()[4..]))
+    out
+}
+
+priv fn png(width: u8, height: u8, depth: u8, color: u8, interlaced: u8, parts: [Vec<u8>]) -> Vec<u8> {
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    out.push_bytes(part(b"IHDR", [0, 0, 0, width, 0, 0, 0, height, depth, color, 0, 0, interlaced]))
+    for p in parts { out.push_bytes(p) }
+    out.push_bytes(part(b"IEND", b""))
+    out
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { std.compress.deflate.deflate_zlib(std.Vec.zeroed_u8(n)) }
+
+test "every kind of PNG needs its exact number of bytes" {
+    // Color type, depth, and the unpacked size of 7 x 5 pixels, plain and interlaced. The sizes come
+    // from a program that walked over all pixels one by one.
+    let kinds: [(u8, u8, u64, u64)] = [
+        (0, 1, 10, 22), (0, 2, 15, 24), (0, 4, 25, 32), (0, 8, 40, 46), (0, 16, 75, 81), (2, 8, 110, 116), (2, 16, 215, 221), (3, 1, 10, 22),
+        (3, 2, 15, 24), (3, 4, 25, 32), (3, 8, 40, 46), (4, 8, 75, 81), (4, 16, 145, 151), (6, 8, 145, 151), (6, 16, 285, 291),
+    ]
+    for (color, depth, plain, interlaced) in kinds {
+        for (way, size) in [(0u8, plain), (1u8, interlaced)] {
+            assert check_png(png(7, 5, depth, color, way, [part(b"IDAT", zeros(size))])) == .Good
+            assert check_png(png(7, 5, depth, color, way, [part(b"IDAT", zeros(size - 1))])) == damaged("part of the picture is missing")
+        }
+    }
+    // Six of the seven steps have no pixels here.
+    assert check_png(png(1, 1, 8, 0, 1, [part(b"IDAT", zeros(2))])) == .Good
+}
+
+test "odd but healthy PNG" {
+    provide { std.sys.Host } {
+        let plain = load("plain.png")?
+        assert check_png(insert(plain, plain.len(), b"left over")) == .Good
+        assert check_png(insert(plain, 33, part(b"prVt", b"private"))) == .Good
+    }
+    // Too many rows, and other data behind the packed picture.
+    assert check_png(png(7, 5, 8, 0, 0, [part(b"IDAT", zeros(99))])) == .Good
+    assert check_png(png(7, 5, 8, 0, 0, [part(b"IDAT", insert(zeros(40), zeros(40).len(), b"left over"))])) == .Good
+    // The packed data has a checksum of its own, but some programs leave it out.
+    let packed = zeros(40)
+    for missing in 1..5 { assert check_png(png(7, 5, 8, 0, 0, [part(b"IDAT", packed[..packed.len() - missing])])) == .Good }
+    // One byte in every part, and empty parts.
+    let parts: Vec<Vec<u8>> = [part(b"IDAT", b"")]
+    for b in packed { parts.push(part(b"IDAT", [b])); parts.push(part(b"IDAT", b"")) }
+    assert check_png(png(7, 5, 8, 0, 0, parts)) == .Good
+}
+
+test "damaged PNG" {
+    let packed = zeros(40)
+    let good = part(b"IDAT", packed)
+    packed[packed.len() - 1] ^= 1
+    assert check_png(png(7, 5, 8, 0, 0, [part(b"IDAT", packed)])) == damaged("picture data is damaged")
+    // A row starts with a number from 0 to 4.
+    assert check_png(png(7, 5, 8, 0, 0, [part(b"IDAT", std.compress.deflate.deflate_zlib(Vec.filled(40, 5u8)))])) == damaged("picture data is damaged")
+    assert check_png(png(7, 5, 8, 0, 0, [])) == damaged("part of the picture is missing")
+
+    let text = part(b"tEXt", b"Title\0made up")
+    text[12] ^= 1
+    assert check_png(png(7, 5, 8, 0, 0, [text, good.clone()])) == damaged("extra information is damaged, the picture still opens")
+    let cut = png(7, 5, 8, 0, 0, [good])
+    assert check_png(cut[..cut.len() - 12]) == damaged("the end of the file is missing, the picture still opens")
+
+    provide { std.sys.Host } {
+        let steps = load("animation.png")?
+        steps[steps.len() - 20] ^= 1
+        assert check_png(steps) == damaged("the animation is damaged, the first picture still opens")
+    }
+}
+
+test "unknown and very big PNG" {
+    assert check_png(png(7, 5, 8, 5, 0, [part(b"IDAT", zeros(40))])) == unchecked("an unknown kind of PNG")
+    // Only as much as allowed is unpacked. `check_png` then relies on the checksums.
+    let packed = zeros(40)
+    let pieces = [Piece { at: 0, len: packed.len() }]
+    assert read_rows(packed, pieces, false, [Pass { row: 8, rows: 5 }], 40) == .Whole
+    assert read_rows(packed, pieces, false, [Pass { row: 8, rows: 5 }], 39) == .Unknown
+}
+
+// GIF
+
+/// A GIF with one pixel, packed as `codes`.
+priv fn one_pixel(codes: [u8]) -> Vec<u8> {
+    let out = b"GIF89a\x01\x00\x01\x00\x80\x00\x00abcdef,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02".to_vec()
+    out.push(codes.len().to_u8())
+    out.push_bytes(codes)
+    out.push_bytes(b"\x00;")
+    out
+}
+
+test "odd but healthy GIF" {
+    provide { std.sys.Host } {
+        let plain = load("plain.gif")?
+        let end = plain.len() - 1
+        assert check_gif(insert(plain, end + 1, b"left over")) == .Good
+        assert check_gif(insert(plain, end, b"\x00\x00")) == .Good
+        assert check_gif(insert(plain, end, b"!\xfe\x05words\x00")) == .Good
+        // Data behind the end code, inside the only block of the picture.
+        let picture = 13 + color_table(plain[10])
+        assert picture + 12 + plain[picture + 11].to_u64() == end - 1
+        let more = insert(plain, end - 1, b"more")
+        more[picture + 11] += 4
+        assert check_gif(more) == .Good
+        // A picture outside the screen; programs then make the screen larger.
+        let outside = plain.clone()
+        outside[picture + 2] = 9
+        assert check_gif(outside) == .Good
+    }
+    assert check_gif(one_pixel(b"\x44\x01")) == .Good
+    // Without the code that starts a picture, and without the one that ends it.
+    assert check_gif(one_pixel(b"\x28")) == .Good
+    assert check_gif(one_pixel(b"\x04")) == .Good
+    // The last bits only fill up the byte, but look like more pixels.
+    assert check_gif(one_pixel(b"\x04\x00")) == .Good
+}
+
+test "damaged GIF" {
+    // Two pixels and an end code, a code that does not exist yet, no pixels.
+    assert check_gif(one_pixel(b"\x04\x0a")) == damaged("picture data is damaged")
+    assert check_gif(one_pixel(b"\x3c")) == damaged("picture data is damaged")
+    assert check_gif(one_pixel(b"\x2c")) == damaged("picture data is damaged")
+    assert check_gif(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;") == damaged("the picture itself is missing")
+}
+
+// WebP
+
+/// The picture of a simple WebP file, with `more` right behind it, in the same part or in one of its own.
+priv fn webp(file: [u8], more: [u8], same_part: bool) -> Vec<u8> {
+    let len = std.bytes.load_u32_le(file, 16).to_u64()
+    let out: Vec<u8> = []
+    out.push_bytes(file[12..16])
+    out.push_u32_le((len + if same_part { more.len() } else { 0 }).to_u32())
+    out.push_bytes(file[20..20 + len])
+    if !same_part && len % 2 == 1 { out.push(0) }
+    out.push_bytes(more)
+    if out.len() % 2 == 1 { out.push(0) }
+    let whole = b"RIFF".to_vec()
+    whole.push_u32_le((out.len() + 4).to_u32())
+    whole.push_bytes(b"WEBP")
+    whole.push_bytes(out)
+    whole
+}
+
+test "odd but healthy WebP" {
+    provide { std.sys.Host } {
+        for name in ["lossy.webp", "lossless.webp"] {
+            let data = load(name)?
+            assert webp(data, b"", true) == data
+            assert check_webp(insert(data, data.len(), b"left over")) == .Good
+            assert check_webp(webp(data, b"JUNK\x05\x00\x00\x00words\x00", false)) == .Good
+            // Zeros that only fill up the space.
+            assert check_webp(webp(data, std.Vec.zeroed_u8(300), true)) == .Good
+        }
+    }
+}
+
+test "damaged WebP" {
+    provide { std.sys.Host } {
+        for name in ["lossy.webp", "lossless.webp"] {
+            let data = load(name)?
+            assert check_webp(webp(data, b"JUNK\x99\x00\x00\x00words\x00", false)) == damaged("extra information is damaged, the picture still opens")
+            assert check_webp(webp(data, Vec.filled(300, 0xa5u8), true)) == damaged("picture data is damaged, the picture still opens")
+        }
+        // Another size than the one in front.
+        let shaded = load("shaded.webp")?
+        shaded[24] += 1
+        assert check_webp(shaded) == damaged("picture data is damaged")
+    }
+}
+
+test "unknown and very big WebP" {
+    provide { std.sys.Host } {
+        let unknown = load("lossless.webp")?
+        unknown[24] |= 0xe0
+        assert check_webp(unknown) == unchecked("an unknown kind of WebP")
+        let big = load("lossless.webp")?
+        for i in 21..24 { big[i] = 0xff }
+        big[24] |= 0x0f
+        assert check_webp(big) == unchecked("too big to unpack here")
+    }
+}

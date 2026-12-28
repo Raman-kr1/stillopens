@@ -1,0 +1,116 @@
+namespace stillopens.picture
+
+/// Reused for every picture in a file. `pixels_left` keeps tiny files from asking for hours of work.
+priv struct Room { still: Vec<u8>, pixels: Vec<u8>, pixels_left: u64 }
+
+/// WebP has no checksums. Every picture, also every step of an animation, is unpacked once.
+pub fn check_webp(data: [u8]) -> stillopens.Verdict {
+    let cut: stillopens.Verdict = .Damaged { why: if ends_in_zeros(data) { "the rest of the file is only zeros" } else { "the end of the file is missing" } }
+    if data.len() < 12 { return cut }
+    let promised = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    // The last byte may be padding that a program left out.
+    if promised > data.len() + 1 { return cut }
+    if promised < 12 { return .Damaged { why: "picture data is damaged" } }
+    // ponytail: enough for one picture of any size, plus 1024 pixels for every byte of an animation;
+    // an animation that packs better than that counts as too big.
+    let room = Room { still: [], pixels: [], pixels_left: 4 * image.MAX_RASTER_PIXELS + 1024 * data.len() }
+    let found = read_parts(data[12..std.num.min<u64>(promised, data.len())], false, mut room)
+    if found is .Damaged && (promised > data.len() || ends_in_zeros(data)) { cut } else { found }
+}
+
+/// Reads the parts of a file, or those inside one step of its animation.
+priv fn read_parts(parts: [u8], inside: bool, mut room: Room) -> stillopens.Verdict {
+    let canvas: Option<(u32, u32)> = .None
+    let alpha: [u8] = b""
+    let still = false
+    let steps = false
+    let at: u64 = 0
+    while at < parts.len() && parts.len() - at >= 8 {
+        let name = parts[at..at + 4]
+        let len = std.bytes.load_u32_le(parts, at + 4).to_u64()
+        if len > parts.len() - at - 8 {
+            return .Damaged { why: if still && !steps { "extra information is damaged, the picture still opens" } else { "picture data is damaged" } }
+        }
+        let body = parts[at + 8..at + 8 + len]
+        if std.bytes.eq(name, b"VP8X") && len >= 10 {
+            canvas = .Some((std.bytes.load_u24_le(body, 4) + 1, std.bytes.load_u24_le(body, 7) + 1))
+        } else if std.bytes.eq(name, b"ALPH") {
+            alpha = body
+        } else if !still && (std.bytes.eq(name, b"VP8 ") || std.bytes.eq(name, b"VP8L")) {
+            match read_picture(name, body, alpha, mut room) {
+                .Ok(size) => {
+                    if canvas is .Some(c) && c != size { return .Damaged { why: "picture data is damaged" } }
+                    if has_unused_data(name, body, mut room) { return .Damaged { why: "picture data is damaged, the picture still opens" } }
+                },
+                .Err(image.Error.Malformed) => return .Damaged { why: "picture data is damaged" },
+                .Err(image.Error.PixelLimit { .. }) => return .Unchecked { why: "too big to unpack here" },
+                .Err(image.Error.Unsupported) => return .Unchecked { why: "an unknown kind of WebP" },
+            }
+            still = true
+        } else if !inside && std.bytes.eq(name, b"ANMF") {
+            if len < 16 { return .Damaged { why: "picture data is damaged" } }
+            let step = read_parts(body[16..], true, mut room)
+            if step is .Good {} else { return step }
+            steps = true
+        }
+        at += 8 + len + (len & 1)
+    }
+    if still || steps { .Good } else { .Damaged { why: "picture data is damaged" } }
+}
+
+/// WebP often unpacks even from garbage. But the programs that write it leave at most a few bytes
+/// unused, while garbage seldom fills a picture exactly. So the data went wrong somewhere if the
+/// picture does not need the last 64 bytes.
+priv fn has_unused_data(name: [u8], body: [u8], mut room: Room) -> bool {
+    if body.len() < 128 || !opens(name, body[0..body.len() - 64], mut room) { return false }
+    // The harmless exception: a complete picture, and then nothing but zeros.
+    let used = body.len()
+    while used > 0 && body[used - 1] == 0 { used -= 1 }
+    let padding = body.len() - used >= 64 && (used < 64 || !opens(name, body[0..used - 64], mut room)) && opens(name, body[0..used + 8], mut room)
+    !padding && room.pixels_left > 0
+}
+
+priv fn opens(name: [u8], body: [u8], mut room: Room) -> bool { read_picture(name, body, b"", mut room) is .Ok }
+
+/// Unpacks one picture and returns its width and height. `image` reads only the first picture of a
+/// file and insists on a tidy one, so each picture goes in as a small file of its own.
+priv fn read_picture(name: [u8], body: [u8], alpha: [u8], mut room: Room) -> Result<(u32, u32), image.Error> {
+    // No packed picture needs more bytes than the largest unpacked one.
+    if body.len() + alpha.len() > image.MAX_RASTER_PIXELS * 4 { return .Err(.PixelLimit { w: 0, h: 0 }) }
+    let see_through = alpha.len() > 0 && std.bytes.eq(name, b"VP8 ") && body.len() >= 10
+    room.still.clear()
+    room.still.push_bytes(b"RIFF")
+    room.still.push_u32_le((12 + padded(body) + if see_through { 26 + padded(alpha) } else { 0 }).to_u32())
+    room.still.push_bytes(b"WEBP")
+    if see_through {
+        let width = (std.bytes.load_u16_le(body, 6) & 0x3fff).to_u32()
+        let height = (std.bytes.load_u16_le(body, 8) & 0x3fff).to_u32()
+        if width == 0 || height == 0 { return .Err(.Malformed) }
+        room.still.push_bytes(b"VP8X\x0a\x00\x00\x00\x10\x00\x00\x00")
+        room.still.push_u24_le(width - 1)
+        room.still.push_u24_le(height - 1)
+        add_part(b"ALPH", alpha, mut room.still)
+    }
+    add_part(name, body, mut room.still)
+    room.pixels.clear()
+    let caps = image.Caps { max_pixels: std.num.min<u64>(room.pixels_left, image.MAX_RASTER_PIXELS) }
+    try {
+        let head = image.decode_into(room.still.view_of(), caps, mut room.pixels)?
+        room.pixels_left -= head.w.to_u64() * head.h.to_u64()
+        .Ok((head.w, head.h))
+    } catch {
+        e => {
+            if e is .PixelLimit { room.pixels_left = 0 }
+            .Err(e)
+        },
+    }
+}
+
+priv fn padded(body: [u8]) -> u64 { body.len() + (body.len() & 1) }
+
+priv fn add_part(name: [u8], body: [u8], mut to: Vec<u8>) {
+    to.push_bytes(name)
+    to.push_u32_le(body.len().to_u32())
+    to.push_bytes(body)
+    if body.len() & 1 == 1 { to.push(0) }
+}
