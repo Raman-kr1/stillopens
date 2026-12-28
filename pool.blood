@@ -9,7 +9,8 @@ pub const FAILED: str = "the checker failed on this file, please report it"
 priv const SIGBUS: u8 = if std.os.linux() { 7 } else { 10 }
 
 /// The nanoseconds a worker gets for a file of `size` bytes: a minute, and one second for every 2 MB.
-pub fn patience(size: u64) -> u64 { (60 + size / 2_000_000) * 1_000_000_000 }
+/// A file with holes can claim to be bigger than any disk, so it stops at some days.
+pub fn patience(size: u64) -> u64 { (60 + std.num.min(size / 2_000_000, 1_000_000)) * 1_000_000_000 }
 
 /// Why the collecting of answers ended.
 @derive(Copy, Eq, Show)

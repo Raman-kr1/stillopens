@@ -71,23 +71,24 @@ priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } 
 
 /// Checks a database together with the files SQLite keeps beside it.
 priv fn check_database(path: [u8], data: [u8]) -> Verdict needs { std.os.Libc } fails { std.os.Errno } {
-    let journal = map_beside(path, "-journal")?
+    let .Some(journal) = map_beside(path, "-journal")? else { return .Unchecked { why: IN_CLOUD } }
     defer { let _ = try journal.close() }
     // SQLite clears the first byte when a change is finished but the file stays.
     if journal.view_of().len() > 0 && journal.view_of()[0] != 0 {
         return .Unchecked { why: "a change was not finished; open it once with its own app" }
     }
-    let wal = map_beside(path, "-wal")?
+    let .Some(wal) = map_beside(path, "-wal")? else { return .Unchecked { why: IN_CLOUD } }
     defer { let _ = try wal.close() }
     check(.Sqlite, data, wal.view_of())
 }
 
-/// The content of the file at `path` plus `ending`, empty when there is none.
-priv fn map_beside(path: [u8], ending: str) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+/// The content of the file at `path` plus `ending`: empty when there is no such file, `None` when it
+/// is only in the cloud.
+priv fn map_beside(path: [u8], ending: str) -> Option<std.ReadMap> needs { std.os.Libc } fails { std.os.Errno } {
     let full = std.bytes.Bytes.from_vec(std.slice.to_vec(path))
     full.push_str(ending)
-    try { map_file(full.view_of(), false)? } catch {
-        std.os.Errno { code } => if code == std.os.ENOENT { std.ReadMap.empty() } else { fail std.os.Errno { code } },
+    try { if is_in_cloud(stat_file(full.view_of())?) { .None } else { .Some(map_file(full.view_of(), false)?) } } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .Some(std.ReadMap.empty()) } else { fail std.os.Errno { code } },
     }
 }
 

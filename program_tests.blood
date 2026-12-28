@@ -166,6 +166,14 @@ needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.task
     check_all(fake_worker("/"), files, jobs, signals, mut report)?
 }
 
+test "the time a file gets" {
+    assert patience(0) == 60_000_000_000
+    assert patience(1_999_999) == 60_000_000_000
+    assert patience(200_000_000) == 160_000_000_000
+    // The size of a file with holes can be any number.
+    assert patience(std.u64.MAX) > patience(1_000_000_000_000)
+}
+
 test "a worker that dies costs one file" {
     let names = ["a", "slow1", "b", "trap", "c", "signal", "lost", "d", "flaky", "e", "noise", "f", "slow2", "trap2", "trap3", "g"]
     let expected = """
