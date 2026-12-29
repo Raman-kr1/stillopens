@@ -77,6 +77,9 @@ test "one byte that is not zero is not a file of zeros" {
 
 test "an empty tar archive is only zeros" {
     assert verdict_of("a.tar", std.bytes.Bytes.zeroed(10_240).view_of()) == "unchecked: an empty archive, or its content is lost"
+    let lost_start = std.bytes.Bytes.zeroed(4096)
+    lost_start.push_str("the rest of an archive")
+    assert verdict_of("a.tar", lost_start.view_of()) == "damaged: the beginning of the file is damaged"
 }
 
 test "well-known other types with a wrong name are not damaged" {

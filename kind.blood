@@ -87,8 +87,8 @@ pub fn decide(name: [u8], data: [u8]) -> Next {
     if kind == .Pdf && holds(data[0..std.num.min(data.len(), 1024)], b"%PDF-") { return .Check { kind } }
     // A skippable frame in front of the data; LZ4 files can start with the same mark.
     if kind == .Zstd && data[0] >> 4 == 5 && marked(data, 1, b"\x2a\x4d\x18") { return .Check { kind } }
-    // Old tar files start with the name of a file, which can look like anything.
-    if kind == .Tar { return unchecked(OTHER_TYPE) }
+    // Old tar files start with the name of a file, which can look like anything but zeros.
+    if kind == .Tar { return if zeros(data[0..std.num.min(data.len(), 512)]) { damaged(BAD_START) } else { unchecked(OTHER_TYPE) } }
     // Only the word `WEBP` in front of the picture is broken.
     if kind == .Webp && marked(data, 12, b"VP8") { return damaged(BAD_START) }
     let other = other_type(data)

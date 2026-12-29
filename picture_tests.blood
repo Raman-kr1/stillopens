@@ -211,6 +211,8 @@ test "odd but healthy GIF" {
     assert check_gif(one_pixel(b"\x04")) == .Good
     // The last bits only fill up the byte, but look like more pixels.
     assert check_gif(one_pixel(b"\x04\x00")) == .Good
+    // Longer codes than the rules allow: start, one pixel, end, 12 bits each.
+    assert check_gif(b"GIF89a\x01\x00\x01\x00\x80\x00\x00abcdef,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x0b\x05\x00\x08\x00\x01\x08\x00;") == .Good
 }
 
 test "damaged GIF" {

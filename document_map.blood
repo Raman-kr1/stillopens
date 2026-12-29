@@ -21,6 +21,24 @@ priv fn has_lost_table(data: [u8], w: Walk) -> bool {
     !w.has_start && !w.holes.is_empty()
 }
 
+/// Whether blocks of the disk are missing in the middle: something in front stands where a table says, but a
+/// table comes too early by a multiple of 512 bytes. In a file that is only sloppy, that takes a big coincidence.
+priv fn has_gap(data: [u8], w: Walk) -> bool {
+    // The first table for each place inside a block.
+    let tables: [u64; 512] = [std.u64.MAX; 512]
+    for at in w.tables { tables[at % 512] = std.num.min(tables[at % 512], at) }
+    let right = std.u64.MAX
+    for p in w.promised {
+        let i = w.objects.view_of().partition_point { o => o.at < p.at }
+        if p.at < right && i < w.objects.len() && w.objects[i].at == p.at && w.objects[i].id == p.id { right = p.at }
+    }
+    for place in w.links {
+        let table = tables[place % 512]
+        if right < table && table < place && !has_table_at(data, w, place) { return true }
+    }
+    false
+}
+
 /// Counts the objects that a table promises, whose place holds nothing readable, and that stand nowhere
 /// else either. A place that holds something readable proves nothing: some writers list objects that
 /// never existed.

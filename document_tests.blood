@@ -111,6 +111,14 @@ test "a lost block is found wherever it is" {
                 assert check(hurt) is .Damaged { .. }
             }
         }
+        // The same when the block is gone and everything behind it moved up. That shows as long as the first
+        // object and the table are still there.
+        for (name, table) in [("plain", 3061u64), ("packed", 2687)] {
+            let data = fixture(name)?
+            for i in 2..=(table - 512) / 16 {
+                assert check(join(data[..16 * i], data[16 * i + 512..])) is .Damaged { .. }
+            }
+        }
     }
 }
 

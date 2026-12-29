@@ -59,7 +59,8 @@ priv fn color_table(flags: u8) -> u64 { if flags >= 0x80 { 6 << (flags & 7).to_u
 priv fn count_pixels(data: [u8], want: u64, mut at: u64, mut lengths: Vec<u16>) -> Rows {
     let size = data[at].to_u64()
     at += 1
-    if size < 2 || size > 8 { return .Broken }
+    // The rules allow 2 to 8, but a few programs use others and every reader takes them.
+    if size == 0 || size > 11 { return .Broken }
     let clear: u64 = 1 << size
     for i in 0..clear { lengths[i] = 1 }
     let next = clear + 2

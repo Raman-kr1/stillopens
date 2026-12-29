@@ -29,6 +29,7 @@ priv fn judge(data: [u8], w: Walk) -> stillopens.Verdict {
                 else { "$hurt of $parts parts are damaged" },
         }
     }
+    if has_gap(data, w) { return .Damaged { why: "a piece of the file is missing" } }
     if w.table_garbled || has_lost_table(data, w) { return .Damaged { why: "the inner list of its parts is damaged, it may still open" } }
     if w.locked { return .Unchecked { why: "locked with a password" } }
     if w.too_big { return .Unchecked { why: "too big to unpack here" } }
