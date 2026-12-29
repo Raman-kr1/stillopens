@@ -14,3 +14,66 @@ pub enum Verdict {
 
 /// The most memory one check may use for unpacked data.
 pub const MAX_UNPACKED: u64 = 1_073_741_824
+
+/// How the look at one file or folder ended.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Good, Damaged, Skipped, Error }
+
+/// The result for one file or folder.
+@derive(Eq, Show)
+pub struct Answer {
+    /// The name of the file's kind, or empty when it is not one we know.
+    pub kind: str,
+    pub outcome: Outcome,
+    /// Empty for a good file.
+    pub why: str,
+}
+
+/// The answer to a file of `kind` (or empty) whose check ended with `verdict`.
+pub fn Answer.of(kind: str, verdict: Verdict) -> Answer {
+    let (outcome, why): (Outcome, str) = match verdict {
+        .Good => (.Good, ""),
+        .Damaged { why } => (.Damaged, why.clone()),
+        .Unchecked { why } => (.Skipped, why.clone()),
+    }
+    Answer { kind: kind.clone(), outcome, why }
+}
+
+/// The answer to a file or folder that can't be read, where `code` is the error of the system.
+pub fn Answer.trouble(code: i32, what: str) -> Answer {
+    if code == std.os.ENOENT { return Answer { kind: "", outcome: .Skipped, why: "moved or deleted during the check" } }
+    let why = if code == std.os.EACCES || code == std.os.EPERM {
+        "no permission to open this $what"
+    } else if code == std.os.EIO {
+        "the disk can't read this $what"
+    } else {
+        "can't open this $what: ${std.text.lower("${std.sys.io_of(code, "").kind}")}"
+    }
+    Answer { kind: "", outcome: .Error, why }
+}
+
+/// The answer as a worker writes it: `kind TAB letter TAB why`, and a line end.
+pub fn Answer.line(a: Answer) -> str {
+    let letter = match a.outcome {
+        .Good => "G",
+        .Damaged => "D",
+        .Skipped => if a.why == OTHER_TYPE { "S" } else { "U" },
+        .Error => "E",
+    }
+    // `why` can hold a name from inside an archive.
+    "${a.kind}\t$letter\t${std.text.escape_term_hazards(a.why)}\n"
+}
+
+/// Reads what `Answer.line` wrote. `None` for anything else, also for a line without its end.
+pub fn Answer.parse(line: str) -> Option<Answer> {
+    let parts = line.split("\t")
+    if parts.len() != 3 || !line.ends_with("\n") { return .None }
+    let outcome: Outcome = match parts[1] {
+        "G" => .Good,
+        "D" => .Damaged,
+        "S" | "U" => .Skipped,
+        "E" => .Error,
+        _ => return .None,
+    }
+    .Some(Answer { kind: parts[0].clone(), outcome, why: parts[2].trim_end() })
+}

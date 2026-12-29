@@ -1,11 +1,144 @@
 /// `stillopens`: reads every file in a folder and lists the ones that are damaged.
 namespace stillopens
 
+/// Reads every file in a folder completely and lists the damaged ones. Changes nothing.
+@derive(cli.Command)
+@cli.Command(
+    name: "stillopens",
+    version: "stillopens 0.1.0",
+    after_help: "It checks JPEG, PNG, GIF and WebP pictures, PDF, Word, Excel, PowerPoint, OpenDocument\nand EPUB files, FLAC music, SQLite databases, and ZIP, GZIP, XZ, ZSTD and TAR archives.\nThe content decides what a file is, not its name.\n\nExit code: 0 nothing is damaged, 1 a file is damaged or can't be read, 2 wrong use.",
+)
+priv struct Options {
+    @cli.Command(help: "Also list the files that were not checked, and why") priv all: bool,
+    @cli.Command(help: "Print one JSON object per line, and a summary at the end") priv json: bool,
+    @cli.Command(value_name: "N", help: "Check N files at the same time (default: one per processor, at most 8)") priv jobs: Option<u64>,
+    @cli.Command(positional: true, value_name: "PATH", help: "Folders or files to check") priv paths: Vec<std.path.OsPath>,
+}
+
+/// How to use the program, on one line.
+priv const USAGE: str = "stillopens [--all] [--json] [--jobs N] [--] PATH..."
+
+/// More workers than this would only wait for the disk, and need too many open files.
+priv const MOST_JOBS: u64 = 64
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try { work()?; 0 } catch {
-            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("stillopens: $kind"); 2 },
-            std.io.TooLong { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("stillopens: bad path in the list"); 2 },
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        try {
+            // The program starts copies of itself like this. It is not for people, so no help names it.
+            if std.sys.Env.arg(0) == .Some("--worker") && std.sys.Env.arg(1) == .None { work()?; return 0 }
+            let spec = cli.with_usage_lines(cli.describe<Options>(""), [USAGE])
+            run(cli.Command.decode<Options>(cli.match_env_bytes(move spec)?, cli.ROOT_CMD)?)?
+        } catch {
+            cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message, usage, code, kind }),
+            std.sys.IoError { kind, path } => if kind is .BrokenPipe && path == "<stdout>" {
+                // The reader has seen enough, as in `stillopens ~ | head`.
+                end_by(std.sys.SIGPIPE)
+            } else {
+                refuse("$path: $kind")
+            },
+            std.io.TooLong { .. } => refuse("a path is too long"),
         }
+    }
+}
+
+priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why")
+    2
+}
+
+/// Ends the program the way `signal` would have, so that a shell script around it stops too.
+priv fn end_by(signal: i32) -> u8 needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal)
+    (128 + signal).to_u8()
+}
+
+priv fn run(options: Options) -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.os.Libc, std.tasks.Tasks }
+fails { cli.Usage, std.sys.IoError } {
+    if options.paths.len() == 0 {
+        fail cli.refuse("error: name a folder or a file to check\n\nUsage: $USAGE\n\nFor more information, try '--help'.")
+    }
+    let jobs = options.jobs ?? std.num.min(std.os.cpu_count(), 8)
+    if jobs == 0 || jobs > MOST_JOBS { fail cli.refuse("error: --jobs takes a number from 1 to $MOST_JOBS") }
+
+    let report = Report.new(options.all, options.json)
+    let disks = disks_of(options.paths)
+    let files = list_files(options.paths, mut report)?
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut command, "--worker")
+
+    // Not SIGHUP: watching it would undo `nohup`. When the terminal closes, the workers end by themselves.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let stop = {
+        defer { let _ = try signals.close() }
+        check_all(command, files, std.num.min(jobs, files.len()), signals, mut report)?
+    }
+    if stop is .Signal { signal } {
+        report.clear_progress()
+        let done = report.count.checked() + report.count.skipped() + report.count.errors
+        std.sys.Stdio.eprintln("stillopens: stopped after ${number(done)} of ${number(files.len())} files")
+        return end_by(signal.number())
+    }
+    report.finish()?
+    // After a disk was pulled out, all files are only "moved or deleted". Don't call that a good result.
+    if disks_of(options.paths) != disks { fail cli.refuse("error: the folder or its disk is gone, so this result is not complete") }
+    if report.count.damaged + report.count.errors > 0 { 1 } else { 0 }
+}
+
+/// The disk each path is on, or `None` for a path that can't be reached.
+priv fn disks_of(paths: [std.path.OsPath]) -> Vec<Option<u64>> needs { std.os.Libc } {
+    let disks: Vec<Option<u64>> = []
+    for path in paths {
+        disks.push(try { .Some(std.sys.stat_meta(std.os.stat_bytes(path.view_of())?).dev) } catch { std.os.Errno { .. } => .None })
+    }
+    disks
+}
+
+/// Every file to check: those in `paths`, and all below the folders in it.
+priv fn list_files(paths: [std.path.OsPath], mut report: Report) -> Vec<Entry>
+needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { cli.Usage } {
+    // A wrong path is refused before the first folder takes its time.
+    let found: Vec<Option<Found>> = []
+    for path in paths {
+        found.push(look_up(path)?)
+    }
+    let files: Vec<Entry> = []
+    for at in 0..paths.len() {
+        let path = paths[at].view_of()
+        match found[at] {
+            .Some(found) => files.push(Entry { path: std.bytes.Bytes.from_vec(std.slice.to_vec(path)), found }),
+            .None => walk(path, mut files, mut report),
+        }
+    }
+    // The paths in one folder are shown as seen from there.
+    if paths.len() == 1 && found[0] is .None {
+        report.hidden = paths[0].len() + if std.bytes.ends_with(paths[0].view_of(), b"/") { 0 } else { 1 }
+    }
+    files
+}
+
+/// What is at a path the user wrote, or `None` for a folder to walk through. A link counts as what
+/// it points to.
+priv fn look_up(path: std.path.OsPath) -> Option<Found> needs { std.os.Libc } fails { cli.Usage } {
+    let st = try { std.os.stat_bytes(path.view_of())? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ENOTDIR {
+            fail cli.refuse("error: there is no ${display(path.view_of())}")
+        } else {
+            return .Some(.Trouble { code })
+        },
+    }
+    let meta = std.sys.stat_meta(st)
+    match meta.kind {
+        .File => .Some(.File { size: meta.len }),
+        .Dir => if is_in_cloud(st) { .Some(.CloudFolder) } else { .None },
+        _ => fail cli.refuse("error: ${display(path.view_of())} is not a file or a folder"),
     }
 }
