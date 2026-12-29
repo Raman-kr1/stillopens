@@ -64,7 +64,8 @@ pub fn kind_of(data: [u8]) -> Option<Kind> {
     if std.bytes.starts_with(data, b"\x1f\x8b\x08") { return .Some(.Gzip) }
     if std.bytes.starts_with(data, b"\xfd7zXZ\x00") { return .Some(.Xz) }
     if std.bytes.starts_with(data, b"\x28\xb5\x2f\xfd") { return .Some(.Zstd) }
-    if marked(data, 257, b"ustar") { return .Some(.Tar) }
+    // A text about tar files can have the word at this place too, but no zeros.
+    if marked(data, 257, b"ustar") && std.bytes.count_byte(data[0..257], 0) > 0 { return .Some(.Tar) }
     .None
 }
 
