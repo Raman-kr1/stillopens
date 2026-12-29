@@ -97,6 +97,9 @@ test "sound that can't be checked" {
         assert check(patch(mono, 18, b"\x00\x00\x00")) == unchecked("an unknown kind of FLAC")
         let stereo = load("stereo")?
         assert check(join(mono[..first_block(mono)], stereo[first_block(stereo)..])) == unchecked("the kind of sound changes inside the file")
+        // Cut after the first block, as `ffmpeg -c copy` does.
+        let second = std.bytes.find(stereo, first_block(stereo) + 1, stereo.len(), b"\xff\xf8")
+        assert check(stereo[..second]) == unchecked("the sound is shorter than the file says")
     }
 }
 

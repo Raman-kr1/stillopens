@@ -41,6 +41,9 @@ pub fn check(data: [u8]) -> stillopens.Verdict {
     let pcm: Vec<u8> = []
     let sum = Md5 {}
     while if total != 0 { sum.size < wanted } else { !is_end(data[at..]) } {
+        // Programs that cut a song without packing it again keep the old length and MD5 in the file.
+        // A copy that stopped exactly between two blocks looks the same, but that is very rare.
+        if sum.size > 0 && is_end(data[at..]) { return .Unchecked { why: "the sound is shorter than the file says" } }
         let rest = data[at..std.num.min<u64>(data.len(), at + largest)]
         let size = unpack_block(rest, mut decoder, mut pcm, mut tries_left)
         if size == 0 {
@@ -98,7 +101,7 @@ priv fn tag_size(data: [u8]) -> u64 {
     size + ((data[6] & 127).to_u64() << 21) + ((data[7] & 127).to_u64() << 14) + ((data[8] & 127).to_u64() << 7) + (data[9] & 127).to_u64()
 }
 
-/// Sound of unknown length goes on to the end of the file or to a tag there.
+/// Sound goes on to the end of the file or to a tag there.
 priv fn is_end(rest: [u8]) -> bool { rest.len() == 0 || std.bytes.starts_with(rest, b"TAG") || std.bytes.starts_with(rest, b"APETAGEX") }
 
 priv fn crc16_table() -> [u16; 256] {
