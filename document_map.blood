@@ -17,7 +17,12 @@ priv fn has_table_at(data: [u8], w: Walk, place: u64) -> bool {
 /// Whether a table of contents should start where nothing readable is left. One that is merely
 /// somewhere else is fine: every reader looks for the objects itself then.
 priv fn has_lost_table(data: [u8], w: Walk) -> bool {
-    for place in w.links { if in_hole(data, w, place) && !has_table_at(data, w, place) { return true } }
+    // Something in front of the file, such as the header of a web server, moves everything. The place zero
+    // stands for "no table".
+    let front = std.bytes.find(data, 0, std.num.min(data.len(), 1024), b"%PDF-")
+    for place in w.links {
+        if place > 0 && in_hole(data, w, place) && !has_table_at(data, w, place) && !has_table_at(data, w, place + front) { return true }
+    }
     !w.has_start && !w.holes.is_empty()
 }
 

@@ -80,7 +80,6 @@ test "other bytes around a zip do no harm" {
     provide { std.sys.Host } {
         let zip = fixture("letters.zip")?
         assert check_zip(join(zip, b"\n")) == .Good
-        assert check_zip(join(zip, zeros(70_000))) == .Good
         assert check_zip(join(b"MZ, a program that unpacks itself", zip)) == .Good
         assert check_zip(join(zip, fixture("streamed.zip")?)) == .Good
         assert check_zip(join(b"PK\x05\x06", zeros(18))) == .Good
@@ -140,10 +139,10 @@ test "what a zip says twice may differ, but not by a single bit" {
 test "a zip that can't be read completely is not called damaged" {
     provide { std.sys.Host } {
         let zip = fixture("letters.zip")?
-        assert check_zip(fixture("locked.zip")?) == unchecked_because("locked with a password")
+        assert check_zip(fixture("locked.zip")?) == unchecked_because("protected with a password")
         assert check_zip(fixture("bzip2.zip")?) == unchecked_because("2 of 4 files inside use a compression this tool can't read")
         let locked = patch(zip, FIRST_IN_LIST + 8, b"\x01")
-        assert check_zip(locked) == unchecked_because("1 of 4 files inside is locked with a password")
+        assert check_zip(locked) == unchecked_because("1 of 4 files inside is protected with a password")
         assert check_zip(patch(locked, SECOND_DATA + 9, b"?")) == damaged_because("1 of 4 files inside is damaged: letters/old/second.txt")
         assert check_zip(patch(zip, end_of(zip) + 4, b"\x02")) == unchecked_because("one part of a split archive")
         // Ten entries for the same data.
@@ -154,6 +153,12 @@ test "a zip that can't be read completely is not called damaged" {
         for _ in 0..9u64 { many.push_bytes(streamed[last..end]) }
         assert check_zip(join(many, patch(streamed[end..], 10, b"\x10"))) == unchecked_because("the files inside overlap, checking them could take forever")
     }
+}
+
+test "many programs don't find the end of an archive behind more than 64 KB of other bytes" {
+    let zip = provide { std.sys.Host } { fixture("letters.zip")? }
+    assert check_zip(join(zip, zeros(65_536))) == .Good
+    assert check_zip(join(zip, zeros(65_537))) == damaged_because("extra bytes at the end, some programs can't open it")
 }
 
 test "several packed files in a row are fine, and so are other bytes behind them" {

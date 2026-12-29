@@ -138,7 +138,7 @@ priv fn check_pages(data: [u8], wal: [u8], move newer: Newer, most: u64) -> stil
     if first.len() < 100 { return .Damaged { why: "the end of the file is missing" } }
     let reserved = first[20].to_u64()
     // An encrypted database keeps a check value in each page, and even these 20 zeros are encrypted.
-    if reserved >= 16 && std.bytes.count_byte(first[72..92], 0) < 10 { return .Unchecked { why: "locked with a password" } }
+    if reserved >= 16 && std.bytes.count_byte(first[72..92], 0) < 10 { return .Unchecked { why: "protected with a password" } }
     let size = std.bytes.load_u16_be(first, 16).to_u64()
     if size == 1 { size = 65536 }
     if size < 512 || size & (size - 1) != 0 || size - reserved < 480 || !std.bytes.eq(first[21..24], b"\x40\x20\x20") {

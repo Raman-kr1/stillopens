@@ -2,15 +2,36 @@
 /// worker dies.
 namespace stillopens
 
-/// The answer for a file whose check crashed or never ended.
+/// The reason for a file whose check crashed.
 pub const FAILED: str = "the checker failed on this file, please report it"
+
+/// The reason for a file whose check never ended.
+pub const TOO_SLOW: str = "took too long, try it again with --jobs 1"
 
 /// The signal for a mapped file whose data can't be read.
 priv const SIGBUS: u8 = if std.os.linux() { 7 } else { 10 }
 
-/// The nanoseconds a worker gets for a file of `size` bytes: a minute, and one second for every 2 MB.
-/// A file with holes can claim to be bigger than any disk, so it stops at some days.
-pub fn patience(size: u64) -> u64 { (60 + std.num.min(size / 2_000_000, 1_000_000)) * 1_000_000_000 }
+/// The seconds a worker gets for a file of `size` bytes while `jobs` workers share the disk, which can
+/// be a very slow one: a minute, and one second for every 100 KB. A file with holes can claim to be
+/// bigger than any disk, so it stops at a day.
+pub fn patience(size: u64, jobs: u64) -> u64 { (60 + std.num.min(size / 100_000, 86_400)) * jobs }
+
+/// How a worker was lost.
+@derive(Copy, Eq, Show)
+priv enum Loss {
+    /// The data of its file was not there.
+    NoData,
+    TooSlow,
+    Crash,
+}
+
+priv fn Loss.answer(loss: Loss) -> Answer {
+    match loss {
+        .NoData => Answer.trouble(std.os.EIO),
+        .TooSlow => Answer.of("", .Unchecked { why: TOO_SLOW }),
+        .Crash => Answer.of("", .Unchecked { why: FAILED }),
+    }
+}
 
 /// Why the collecting of answers ended.
 @derive(Copy, Eq, Show)
@@ -34,7 +55,7 @@ needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.task
     let (stop, troubles) = scope {
         let workers = fork {
             defer results.close()
-            std.tasks.run_workers<Option<std.sys.IoError>>(jobs, |_| serve(command, files, next, results))
+            std.tasks.run_workers<Option<std.sys.IoError>>(jobs, |_| serve(command, files, jobs, next, results))
         }
         let stop = try collect(files, results, signals, mut report)
         // Nobody waits for the rest after a signal, or when the output is closed.
@@ -52,6 +73,8 @@ priv fn collect(files: [Entry], results: std.sync.Channel<(u64, Answer)>, signal
 needs { std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let early = std.Map.new<u64, Answer>()
     let done: u64 = 0
+    // Also counts the files in `early`, which are not on the list yet.
+    let damaged: u64 = 0
     while done < files.len() {
         if std.sys.Signals.try_recv(signals)? is .Some(signal) {
             // Show also what is known about files behind the one that everything waits for.
@@ -65,7 +88,10 @@ needs { std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError 
             .Ok(first) => {
                 let batch: Vec<(u64, Answer)> = [move first]
                 let _ = results.drain(mut batch)
-                for (at, answer) in move batch { early.insert(at, answer) }
+                for (at, answer) in move batch {
+                    if answer.outcome == .Damaged { damaged += 1 }
+                    early.insert(at, answer)
+                }
             },
             .Err(why) => if why == .Closed { return .NoWorkers },
         }
@@ -74,23 +100,22 @@ needs { std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError 
             done += 1
         }
         report.flush()?
-        let damaged = report.count.damaged
-        report.progress("${number(done)} of ${number(files.len())} files, ${number(damaged)} damaged")
+        report.progress("${number(done + early.len())} of ${number(files.len())} files, ${number(damaged)} damaged")
     }
     .Finished
 }
 
 /// Checks one file after another until none is left. Returns the error when no worker can be started.
-priv fn serve(command: std.sys.Command, files: [Entry], next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> Option<std.sys.IoError>
+priv fn serve(command: std.sys.Command, files: [Entry], jobs: u64, next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> Option<std.sys.IoError>
 needs { std.sys.Process } {
     try {
-        while !std.tasks.scope_cancelled() && serve_until_lost(command, files, next, results)? {}
+        while !std.tasks.scope_cancelled() && serve_until_lost(command, files, jobs, next, results)? {}
         .None
     } catch { e => .Some(e) }
 }
 
 /// Checks files with one new worker. Returns whether it was lost, so that another one has to go on.
-priv fn serve_until_lost(command: std.sys.Command, files: [Entry], next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> bool
+priv fn serve_until_lost(command: std.sys.Command, files: [Entry], jobs: u64, next: std.sync.Atomic<u64>, results: std.sync.Channel<(u64, Answer)>) -> bool
 needs { std.sys.Process } fails { std.sys.IoError } {
     let worker = start(command)?
     defer std.sys.IoChild.abort(move worker)
@@ -99,11 +124,12 @@ needs { std.sys.Process } fails { std.sys.IoError } {
         if at >= files.len() { break }
         let path = files[at].path.view_of()
         let (answer, lost): (Answer, bool) = match files[at].found {
+            .Link => (Answer.of("", .Unchecked { why: LINK }), false),
             .CloudFolder => (Answer.of("", .Unchecked { why: IN_CLOUD }), false),
-            .Trouble { code } => (Answer.trouble(code, "folder"), false),
-            .File { size } => match ask(mut worker, path, false, patience(size)) {
+            .Trouble { code } => (Answer.trouble(code), false),
+            .File { size } => match ask(mut worker, path, false, patience(size, jobs)) {
                 .Ok(answer) => (answer, false),
-                .Err(signal) => (if signal == SIGBUS { second_look(command, path, size) } else { failed() }, true),
+                .Err(loss) => (if loss == .NoData { second_look(command, path, patience(size, jobs)) } else { loss.answer() }, true),
             },
         }
         let _ = results.send((at, answer))
@@ -114,40 +140,45 @@ needs { std.sys.Process } fails { std.sys.IoError } {
 
 /// Looks again at a file whose data was not there during the check: either the disk can't read it,
 /// or another program made it shorter. Reading all of it first tells which.
-priv fn second_look(command: std.sys.Command, path: [u8], size: u64) -> Answer needs { std.sys.Process } {
+priv fn second_look(command: std.sys.Command, path: [u8], seconds: u64) -> Answer needs { std.sys.Process } {
     let answer = try {
         let worker = start(command)?
         defer std.sys.IoChild.abort(move worker)
-        ask(mut worker, path, true, patience(size))
-    } catch { std.sys.IoError { .. } => .Err(0) }
-    match answer {
-        .Ok(a) => a,
-        .Err(signal) => if signal == SIGBUS { Answer.trouble(std.os.EIO, "file") } else { failed() },
-    }
+        ask(mut worker, path, true, seconds)
+    } catch { std.sys.IoError { .. } => .Err(.Crash) }
+    match answer { .Ok(a) => a, .Err(loss) => loss.answer() }
 }
-
-priv fn failed() -> Answer { Answer.of("", .Unchecked { why: FAILED }) }
 
 priv fn start(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
 }
 
-/// The worker's answer for `path`, or the signal that ended the worker: 0 when it needed more than
-/// `limit` nanoseconds or ended in another way.
-priv fn ask(mut worker: std.sys.IoChild, path: [u8], read_first: bool, limit: u64) -> Result<Answer, u8> {
+/// The worker's answer for `path`. It counts as too slow after about `seconds`.
+priv fn ask(mut worker: std.sys.IoChild, path: [u8], read_first: bool, seconds: u64) -> Result<Answer, Loss> {
     let line = std.bytes.Bytes.new()
     if read_first { line.push_str(READ_FIRST) }
-    write_path(path, mut line)
+    line.push_str(std.enc.hex_str(path))
     line.push_byte('\n')
     let answer: Option<Answer> = try {
         worker.write_all(line.view_of())?
         line.clear()
+        // Counting waits of a second instead of asking a clock leaves out the time in which everything
+        // stood still: the computer slept, or the user pressed Ctrl-Z.
+        let waits: u64 = 0
         while !std.bytes.ends_with(line.view_of(), b"\n") {
-            if worker.read_stdout_within(mut line, limit)? == 0 { break }
+            let got = try { worker.read_stdout_within(mut line, 1_000_000_000)? } catch {
+                std.sys.IoError { kind, path: pipe } => {
+                    if !(kind is .TimedOut) { fail std.sys.IoError { kind, path: pipe } }
+                    waits += 1
+                    if waits >= seconds { return .Err(.TooSlow) }
+                    continue
+                },
+            }
+            if got == 0 { break }
         }
         Answer.parse(line.to_str() ?? "")
     } catch { std.sys.IoError { .. } => .None }
     if answer is .Some(a) { return .Ok(a) }
     let end = try { worker.wait_within(1_000_000_000)? } catch { std.sys.IoError { .. } => .None }
-    .Err(if end is .Some(.Signal { number }) { number } else { 0 })
+    .Err(if end == .Some(.Signal { number: SIGBUS }) { .NoData } else { .Crash })
 }

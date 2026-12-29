@@ -23,6 +23,8 @@ priv struct List {
     priv cut: bool
     /// The comment behind the list stops early, so the last bytes of the file are gone.
     priv comment_cut: bool
+    /// The bytes behind the end of the archive.
+    priv extra: u64
 }
 
 @derive(Copy)
@@ -75,7 +77,7 @@ priv fn read_end(data: [u8], at: u64) -> End {
     }
     let shift = if start > told { start - told } else { 0 }
     let cut = !exact && shift > 0 && shift % FOUR_GB == 0
-    .Found(List { start, end, count, exact, shift: if cut { 0 } else { shift }, cut, comment_cut: comment > behind })
+    .Found(List { start, end, count, exact, shift: if cut { 0 } else { shift }, cut, comment_cut: comment > behind, extra: behind.saturating_sub(comment) })
 }
 
 /// What checking the files inside found out.
@@ -91,6 +93,8 @@ priv struct Tally {
     priv shared: bool = false
     /// Every file is fine, but a second copy of something isn't.
     priv sloppy: bool = false
+    /// Many programs look for the end of an archive only in the last 64 KB of the file, and it is not there.
+    priv buried: bool = false
     priv list_ok: bool = true
     priv d: std.compress.gzip.Decoder
     priv scratch: Vec<u8> = []
@@ -230,7 +234,7 @@ priv fn check_files(data: [u8], mut list: List, mut t: Tally) {
         let name = data[at + 46..at + 46 + name_len]
         let e = read_entry(head, name, data[at + 46 + name_len..at + 46 + name_len + extra_len])
         let state = check_entry(data, mut list, e, mut last, mut t)
-        if state is .Broken || !std.bytes.ends_with(name, b"/") { t.files += 1 }
+        if !(state is .Good) || !std.bytes.ends_with(name, b"/") { t.files += 1 }
         match state {
             .Good => {},
             .Broken => { t.broken += 1; if t.broken == 1 { t.first = readable(name) } },
@@ -256,9 +260,10 @@ pub fn check_zip(data: [u8]) -> stillopens.Verdict {
             .Missing => return damaged(data, "the end of the file is missing"),
             .Broken => return damaged(data, "the list of files inside is damaged"),
             .Split => return .Unchecked { why: "one part of a split archive" },
-            .Locked => return .Unchecked { why: "locked with a password" },
+            .Locked => return .Unchecked { why: "protected with a password" },
             .Found(list) => list,
         }
+        if rest.len() == data.len() && list.extra > 65_536 { t.buried = true }
         check_files(rest, mut list, mut t)
         // With another file in front, this may be an archive inside of a bigger one that lost its end.
         if list.shift == 0 || !has(data, 0, b"PK\x03\x04") { break }
@@ -267,9 +272,10 @@ pub fn check_zip(data: [u8]) -> stillopens.Verdict {
     if t.broken > 0 { return .Damaged { why: some_of(t.broken, t.files, "is damaged: ${t.first}", "are damaged, first: ${t.first}") } }
     if !t.list_ok { return .Damaged { why: "the list of files inside is damaged" } }
     if t.sloppy { return .Damaged { why: "extra information is damaged, the files inside still open" } }
+    if t.buried { return .Damaged { why: "extra bytes at the end, some programs can't open it" } }
     if t.shared { return .Unchecked { why: "the files inside overlap, checking them could take forever" } }
-    if t.locked == t.files && t.locked > 0 { return .Unchecked { why: "locked with a password" } }
-    if t.locked > 0 { return .Unchecked { why: some_of(t.locked, t.files, "is locked with a password", "are locked with a password") } }
+    if t.locked == t.files && t.locked > 0 { return .Unchecked { why: "protected with a password" } }
+    if t.locked > 0 { return .Unchecked { why: some_of(t.locked, t.files, "is protected with a password", "are protected with a password") } }
     if t.unknown > 0 { return .Unchecked { why: some_of(t.unknown, t.files, NOT_READABLE, "use a compression this tool can't read") } }
     .Good
 }

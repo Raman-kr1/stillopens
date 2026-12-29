@@ -5,6 +5,8 @@ namespace stillopens
 @derive(Copy, Eq, Show)
 pub enum Found {
     File { size: u64 },
+    /// A link in a folder. What it points to is not looked at, because that can be anywhere.
+    Link,
     /// A folder whose content is only in the cloud. Reading it would download it.
     CloudFolder,
     /// A folder that can't be read, with the error of the system.
@@ -17,7 +19,7 @@ pub struct Entry {
 }
 
 /// Adds every file below the folder `root` to `list`: first what is in its subfolders, then its own
-/// files, both sorted by name. Links and special files are left out.
+/// files, both sorted by name. Pipes and other things without content are left out.
 pub fn walk(root: [u8], mut list: Vec<Entry>, mut report: Report) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     // Found back to front: a folder's own files before its subfolders, and the last name first. So
     // no list of half-finished folders is needed.
@@ -65,8 +67,9 @@ priv fn read_folder(folder: [u8], first: bool, mut files: Vec<Entry>, mut below:
         let meta = std.sys.stat_meta(st)
         match meta.kind {
             .File => files.push(Entry { path, found: .File { size: meta.len } }),
+            .Symlink => files.push(Entry { path, found: .Link }),
             .Dir => if is_in_cloud(st) { files.push(Entry { path, found: .CloudFolder }) } else { below.push(path) },
-            _ => (),
+            .Other => (),
         }
     }
 }

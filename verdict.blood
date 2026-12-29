@@ -40,14 +40,16 @@ pub fn Answer.of(kind: str, verdict: Verdict) -> Answer {
 }
 
 /// The answer to a file or folder that can't be read, where `code` is the error of the system.
-pub fn Answer.trouble(code: i32, what: str) -> Answer {
-    if code == std.os.ENOENT { return Answer { kind: "", outcome: .Skipped, why: "moved or deleted during the check" } }
-    let why = if code == std.os.EACCES || code == std.os.EPERM {
-        "no permission to open this $what"
+pub fn Answer.trouble(code: i32) -> Answer {
+    let why = if code == std.os.ENOENT {
+        // One file: another program deleted it. Many files: somebody pulled out the disk.
+        "disappeared during the check"
+    } else if code == std.os.EACCES || code == std.os.EPERM {
+        "no permission to open it"
     } else if code == std.os.EIO {
-        "the disk can't read this $what"
+        "the disk can't read it"
     } else {
-        "can't open this $what: ${std.text.lower("${std.sys.io_of(code, "").kind}")}"
+        "can't open it: ${std.text.lower("${std.sys.io_of(code, "").kind}")}"
     }
     Answer { kind: "", outcome: .Error, why }
 }
@@ -57,7 +59,7 @@ pub fn Answer.line(a: Answer) -> str {
     let letter = match a.outcome {
         .Good => "G",
         .Damaged => "D",
-        .Skipped => if a.why == OTHER_TYPE { "S" } else { "U" },
+        .Skipped => "S",
         .Error => "E",
     }
     // `why` can hold a name from inside an archive.
@@ -71,7 +73,7 @@ pub fn Answer.parse(line: str) -> Option<Answer> {
     let outcome: Outcome = match parts[1] {
         "G" => .Good,
         "D" => .Damaged,
-        "S" | "U" => .Skipped,
+        "S" => .Skipped,
         "E" => .Error,
         _ => return .None,
     }

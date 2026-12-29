@@ -79,6 +79,25 @@ test "odd but healthy sound" {
     }
 }
 
+test "a right checksum proves that a block is whole, even if the decoder refuses it" {
+    provide { std.sys.Host } {
+        let stereo = load("stereo")?
+        let first = first_block(stereo)
+        let second = std.bytes.find(stereo, first + 1, stereo.len(), b"\xff\xf8")
+        // A way of packing that doesn't exist. ffmpeg writes other things that the decoder refuses.
+        let odd = patch(stereo, first + 6, b"\x04")
+        assert check(odd) == damaged("sound data is damaged")
+        let crc: u16 = 0
+        for b in odd[first..second - 2] { crc = next_crc(crc, b) }
+        let whole = patch(odd, second - 2, [(crc >> 8).to_u8(), (crc & 255).to_u8()])
+        assert check(whole) == .Good
+        assert check(whole[..whole.len() - 9]) == damaged("the end of the file is missing")
+        assert check(patch(whole, whole.len() - 9, b"x")) == damaged("sound data is damaged")
+        // Zeros have the checksum zero too.
+        assert check(join(stereo[..first], std.Vec.zeroed_u8(5000))) == damaged("the rest of the file is only zeros")
+    }
+}
+
 test "damaged sound" {
     provide { std.sys.Host } {
         let stereo = load("stereo")?

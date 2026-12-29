@@ -21,7 +21,7 @@ priv fn walked(root: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clo
     let out = ""
     for entry in list {
         out.push(display(entry.path.view_of()[root.len()..]))
-        match entry.found { .File { size } => out.push(" $size"), .CloudFolder => out.push(" cloud"), .Trouble { code } => out.push(" error $code") }
+        match entry.found { .File { size } => out.push(" $size"), .Link => out.push(" link"), .CloudFolder => out.push(" cloud"), .Trouble { code } => out.push(" error $code") }
         out.push("\n")
     }
     out
@@ -42,7 +42,7 @@ test "the walk finds everything once, in a fixed order" {
         """)?
         let found = walked(dir)
         shell(dir, "chmod 700 closed")?
-        assert found == "/.hidden/deep/f 0\n/a/B 0\n/a/_ 0\n/a/a 0\n/b/x/1.jpg 5\n/b/2 0\n/closed error 13\n/.z 0\n/line\\nbreak \\x1b[31m 0\n/z 0\n"
+        assert found == "/.hidden/deep/f 0\n/a/B 0\n/a/_ 0\n/a/a 0\n/a/up link\n/b/x/1.jpg 5\n/b/2 0\n/closed error 13\n/.z 0\n/dangling link\n/line\\nbreak \\x1b[31m 0\n/linked link\n/loop link\n/z 0\n"
 
         // A link is followed only when the user names it, and a `/` at the end changes nothing.
         assert walked("$dir/linked") == "/x/1.jpg 5\n/2 0\n"
@@ -59,7 +59,7 @@ test "paths longer than the system allows" {
         shell(dir, """
             name=$$(printf '%0100d' 7)
             for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45
-            do mkdir $$name; cd $$name; done
+            do mkdir $$name; cd -P $$name; done
             : > last.png
         """)?
         let list: Vec<Entry> = []
@@ -69,17 +69,6 @@ test "paths longer than the system allows" {
         let path = list[0].path.view_of()
         assert path.len() == dir.len() + 45 * 101 + 9
         assert look_at(path, false) == Answer { kind: "", outcome: .Damaged, why: "the file is empty" }
-    }
-}
-
-test "any path survives the way to the worker on one line" {
-    let paths: [[u8]; 9] = [b"plain", b"", b"\\", b"\\n", b"a\nb\rc\\d\\\\", b"\\!", b"\xff\xfe\x00\x01", b"\n\n", b"\\\n"]
-    for path in paths {
-        let line = std.bytes.Bytes.new()
-        write_path(path, mut line)
-        assert std.bytes.eq(read_path(line.view_of()).view_of(), path)
-        for b in line.view_of() { assert b != '\n' && b != '\r' }
-        assert !std.bytes.starts_with(line.view_of(), READ_FIRST)
     }
 }
 
@@ -96,7 +85,7 @@ test "any answer survives the way back on one line" {
 }
 
 /// What the worker says about the file `name` in `dir`.
-priv fn looked(dir: str, name: str) -> str needs { std.os.Libc } { look_at("$dir/$name", false).line() }
+priv fn looked(dir: str, name: str) -> str needs { std.sys.Clock, std.os.Libc } { look_at("$dir/$name", false).line() }
 
 test "the worker looks at a file and what is beside it" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Clock.Live, std.os.Libc } {
@@ -104,21 +93,24 @@ test "the worker looks at a file and what is beside it" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = std.r#test.TempDir.path(temp)
         shell(dir, """
-            : > empty.jpg; printf hello > text.zip; printf hello > notes.db; mkfifo pipe.jpg; mkdir folder.jpg
+            : > empty.jpg; : > film.MP4; : > notes.txt; head -c 5000 /dev/zero > zeros.xlsm; printf hello > text.zip; printf hello > notes.db; mkfifo pipe.jpg; mkdir folder.jpg
             : > closed.jpg; chmod 000 closed.jpg
             : > alias.jpg; printf x > alias.jpg/..namedfork/rsrc || rm alias.jpg # only a Mac has this second part
             printf 'SQLite format 3\\0' > open.db; printf x > open.db-journal
             printf 'SQLite format 3\\0' > done.db; printf '\\0x' > done.db-journal
         """)?
         assert looked(dir, "empty.jpg") == "\tD\tthe file is empty\n"
-        assert looked(dir, "text.zip") == "\tU\tit is really a text file\n"
+        assert looked(dir, "film.MP4") == "\tD\tthe file is empty\n"
+        assert looked(dir, "notes.txt") == "\tS\tother type\n"
+        assert looked(dir, "zeros.xlsm") == "\tD\tthe file is full of zeros\n"
+        assert looked(dir, "text.zip") == "\tS\tit is really a text file\n"
         assert looked(dir, "notes.db") == "\tS\tother type\n"
-        assert looked(dir, "closed.jpg") == "\tE\tno permission to open this file\n"
-        assert looked(dir, "missing.jpg") == "\tU\tmoved or deleted during the check\n"
-        assert looked(dir, "pipe.jpg").starts_with("\tE\tcan't open this file: ")
-        assert looked(dir, "folder.jpg").starts_with("\tE\tcan't open this file: ")
+        assert looked(dir, "closed.jpg") == "\tE\tno permission to open it\n"
+        assert looked(dir, "missing.jpg") == "\tE\tdisappeared during the check\n"
+        assert looked(dir, "pipe.jpg").starts_with("\tE\tcan't open it: ")
+        assert looked(dir, "folder.jpg").starts_with("\tE\tcan't open it: ")
         assert std.os.linux() || looked(dir, "alias.jpg") == "\tS\tother type\n"
-        assert looked(dir, "open.db") == "sqlite\tU\ta change was not finished; open it once with its own app\n"
+        assert looked(dir, "open.db") == "sqlite\tS\ta change was not finished; open it once with its own app\n"
         // This journal is finished, so the checker gets the database.
         assert !looked(dir, "done.db").contains("a change")
     }
@@ -138,12 +130,13 @@ priv fn fake_worker(dir: str) -> std.sys.Command {
     command.cwd = dir.clone()
     std.sys.arg(mut command, "-c")
     std.sys.arg(mut command, """
-        while IFS= read -r path; do
+        while IFS= read -r line; do
+            path=$$(printf %s "$${line#!}" | xxd -r -p)
             case $$path in
             *trap*) exit 101 ;;
             *signal*) kill -SEGV $$$$ ;;
             *lost*) kill -BUS $$$$ ;;
-            *flaky*) case $$path in '\\!'*) ;; *) kill -BUS $$$$ ;; esac ;;
+            *flaky*) case $$line in !*) ;; *) kill -BUS $$$$ ;; esac ;;
             *hang*) sleep 60 ;;
             *noise*) echo 'what is this'; continue ;;
             *slow*) sleep 0.2 ;;
@@ -160,8 +153,8 @@ test "an endless check ends at its time limit" {
     provide { std.sys.SystemProcess } {
         let worker = start(fake_worker("/"))?
         defer std.sys.IoChild.abort(move worker)
-        assert ask(mut worker, b"a", false, 10_000_000_000) == .Ok(Answer { kind: "jpeg", outcome: .Damaged, why: "a" })
-        assert ask(mut worker, b"hang", false, 200_000_000) == .Err(0)
+        assert ask(mut worker, b"a", false, 10) == .Ok(Answer { kind: "jpeg", outcome: .Damaged, why: "a" })
+        assert ask(mut worker, b"hang", false, 1) == .Err(.TooSlow)
     }
 }
 
@@ -172,6 +165,7 @@ needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.task
     for name in names { files.push(entry(name, .File { size: 0 })) }
     files.push(entry("closed", .Trouble { code: std.os.EACCES }))
     files.push(entry("away", .CloudFolder))
+    files.push(entry("link", .Link))
     let signals = std.sys.Signals.open([.Hup])?
     defer { let _ = try signals.close() }
     let report = silent(true, false)
@@ -179,11 +173,12 @@ needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock, std.task
 }
 
 test "the time a file gets" {
-    assert patience(0) == 60_000_000_000
-    assert patience(1_999_999) == 60_000_000_000
-    assert patience(200_000_000) == 160_000_000_000
+    assert patience(0, 1) == 60
+    assert patience(99_999, 8) == 480
+    // 9 MB for each of 8 workers from a network drive with 100 KB/s take 12 minutes.
+    assert patience(9_000_000, 8) >= 12 * 60
     // The size of a file with holes can be any number.
-    assert patience(std.u64.MAX) > patience(1_000_000_000_000)
+    assert patience(std.u64.MAX, MOST_JOBS) == 86_460 * MOST_JOBS
 }
 
 test "a worker that dies costs one file" {
@@ -195,9 +190,9 @@ test "a worker that dies costs one file" {
         skipped  trap    the checker failed on this file, please report it
         damaged  c       c
         skipped  signal   the checker failed on this file, please report it
-        error    lost     the disk can't read this file
+        error    lost     the disk can't read it
         damaged  d        d
-        damaged  flaky    \\!flaky
+        damaged  flaky    flaky
         damaged  e        e
         skipped  noise    the checker failed on this file, please report it
         damaged  f        f
@@ -205,8 +200,9 @@ test "a worker that dies costs one file" {
         skipped  trap2    the checker failed on this file, please report it
         skipped  trap3    the checker failed on this file, please report it
         damaged  g        g
-        error    closed   no permission to open this folder
+        error    closed   no permission to open it
         skipped  away     only in the cloud, not on this disk
+        skipped  link     a link, not followed
 
         """
     for jobs in [1u64, 5] {
@@ -226,7 +222,7 @@ test "the list and the summary look as promised" {
     report.add("/home/me/Backup/work/report.docx", say(.Damaged, "3 of 40 files inside are damaged, first: word/document.xml"))
     for _ in 0..4809 { report.add("/home/me/Backup/x", say(.Good, "")) }
     for _ in 0..179 { report.add("/home/me/Backup/x", say(.Skipped, OTHER_TYPE)) }
-    report.add("/home/me/Backup/x", say(.Skipped, "it is really a HEIC file"))
+    report.add("/home/me/Backup/x", say(.Skipped, "other type: a HEIC picture"))
     for _ in 0..20 { report.add("/home/me/Backup/x", say(.Skipped, LOCKED)) }
     for _ in 0..12 { report.add("/home/me/Backup/x", say(.Skipped, IN_CLOUD)) }
     report.add("/home/me/Backup/notes.db", say(.Damaged, "database page 12 is broken"))
@@ -238,7 +234,7 @@ test "the list and the summary look as promised" {
             damaged  notes.db                database page 12 is broken
 
             4,812 files checked, 3 damaged.
-            212 files not checked: 180 other types, 20 locked with a password, 12 only in the cloud. See them with --all.
+            212 files not checked: 180 other types, 20 protected with a password, 12 only in the cloud. See them with --all.
 
             """
     }
@@ -246,12 +242,18 @@ test "the list and the summary look as promised" {
 
 test "the summary counts everything once" {
     assert Count {}.text(false) == "0 files checked, 0 damaged.\n"
+    let web_page = Count {}
+    web_page.add(say(.Skipped, "it is really a web page"))
+    // It is on the list already, so there is no hint how to see it.
+    assert web_page.text(false) == "0 files checked, 0 damaged.\n1 file not checked: 1 for other reasons.\n"
     let count = Count {}
     for answer in [say(.Good, ""), say(.Error, "the disk can't read this file"), say(.Skipped, OTHER_TYPE)] { count.add(answer) }
     assert count.text(false) == "1 file checked, 0 damaged, 1 can't be read.\n1 file not checked: 1 other type. See it with --all.\n"
-    for why in [FAILED, "too big to unpack here", "2 of 3 files inside are locked with a password", "not readable, maybe locked with a password"] { count.add(say(.Skipped, why)) }
-    assert count.text(true) == "1 file checked, 0 damaged, 1 can't be read.\n5 files not checked: 1 other type, 2 locked with a password, 1 where the checker failed, 1 for other reasons.\n"
-    assert count.json() == "{\"summary\":{\"checked\":1,\"damaged\":0,\"errors\":1,\"skipped\":5,\"skipped_other_types\":1,\"skipped_locked\":2,\"skipped_only_in_cloud\":0,\"skipped_checker_failed\":1,\"skipped_other_reasons\":1}}\n"
+    // What is common and harmless needs no line on the list. The rest does, even without `--all`.
+    for why in ["other type: a HEIC picture", LOCKED, "2 of 3 files inside are protected with a password", IN_CLOUD, LINK] { assert !count.add(say(.Skipped, why)) }
+    for why in [FAILED, TOO_SLOW, "it is really a web page", "not readable: damaged, or locked by its app"] { assert count.add(say(.Skipped, why)) }
+    assert count.text(true) == "1 file checked, 0 damaged, 1 can't be read.\n10 files not checked: 2 other types, 2 protected with a password, 1 only in the cloud, 1 link, 4 for other reasons.\n"
+    assert count.json() == "{\"summary\":{\"checked\":1,\"damaged\":0,\"errors\":1,\"skipped\":10,\"skipped_other_types\":2,\"skipped_protected\":2,\"skipped_only_in_cloud\":1,\"skipped_links\":1,\"skipped_other_reasons\":4}}\n"
     assert number(0) == "0" && number(999) == "999" && number(1000) == "1,000" && number(1_002_003) == "1,002,003"
 }
 

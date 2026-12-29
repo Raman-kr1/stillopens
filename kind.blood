@@ -32,23 +32,35 @@ pub enum Next {
     Done { verdict: Verdict },
 }
 
-/// The reason for a file of a type this program does not know.
+/// The reason for a file of a type this program does not check. More can follow behind it.
 pub const OTHER_TYPE: str = "other type"
+
+/// The reason for a link in a folder.
+pub const LINK: str = "a link, not followed"
 
 /// The reason for a file whose content is not on this computer.
 pub const IN_CLOUD: str = "only in the cloud, not on this disk"
 
 /// The reason for a file or an archive that needs a password.
-pub const LOCKED: str = "locked with a password"
+pub const LOCKED: str = "protected with a password"
 
 priv const BAD_START: str = "the beginning of the file is damaged"
 
 /// File name endings that promise a kind. `.db` is missing: many programs use it for other things.
-priv const ENDINGS: [(str, Kind); 23] = [
+priv const ENDINGS: [(str, Kind); 30] = [
     ("jpg", .Jpeg), ("jpeg", .Jpeg), ("png", .Png), ("gif", .Gif), ("webp", .Webp), ("pdf", .Pdf),
     ("zip", .Zip), ("docx", .Zip), ("xlsx", .Zip), ("pptx", .Zip), ("odt", .Zip), ("ods", .Zip),
     ("odp", .Zip), ("epub", .Zip), ("jar", .Zip), ("flac", .Flac), ("sqlite", .Sqlite), ("sqlite3", .Sqlite),
-    ("gz", .Gzip), ("tgz", .Gzip), ("xz", .Xz), ("zst", .Zstd), ("tar", .Tar),
+    ("gz", .Gzip), ("tgz", .Gzip), ("xz", .Xz), ("zst", .Zstd), ("tar", .Tar), ("docm", .Zip), ("xlsm", .Zip),
+    ("pptm", .Zip), ("dotx", .Zip), ("xltx", .Zip), ("potx", .Zip), ("ppsx", .Zip),
+]
+
+/// Endings of other files that people keep. This program can only see that one of them is empty.
+priv const OTHER_ENDINGS: [str; 42] = [
+    "heic", "heif", "avif", "tif", "tiff", "bmp", "psd", "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2",
+    "mp4", "m4v", "mov", "avi", "mkv", "webm", "mpg", "mpeg", "wmv", "3gp", "mts",
+    "mp3", "m4a", "aac", "ogg", "opus", "wav", "aif", "aiff", "wma",
+    "doc", "xls", "ppt", "rtf", "7z", "rar", "bz2",
 ]
 
 /// Recognises a file by its content; the file name plays no part.
@@ -75,16 +87,19 @@ pub fn decide(name: [u8], data: [u8]) -> Next {
     if std.bytes.starts_with(name, b".") && std.bytes.ends_with(name, b".icloud") { return unchecked(IN_CLOUD) }
     // A Mac writes `._photo.jpg` and Office writes `~$report.docx` beside the file they belong to.
     if std.bytes.starts_with(name, b"._") || std.bytes.starts_with(name, b"~$") { return unchecked(OTHER_TYPE) }
-    let .Some(kind) = kind_by_name(name) else { return unchecked(OTHER_TYPE) }
+    let ending = ending_of(name)
+    let promised = kind_by_ending(ending)
+    if promised is .None && !is_other_ending(ending) { return unchecked(OTHER_TYPE) }
 
     if data.len() == 0 {
         // SQLite itself leaves a file empty until something is written to it.
-        return if kind == .Sqlite { unchecked("the file is empty, as a new database is") } else { damaged("the file is empty") }
+        return if promised == .Some(.Sqlite) { unchecked("the file is empty, as a new database is") } else { damaged("the file is empty") }
     }
     if only_zeros(data) {
         // An archive with nothing in it is a small file of zeros, usually 10 KB.
-        return if kind == .Tar && data.len() <= 1_048_576 { unchecked("an empty archive, or its content is lost") } else { damaged("the file is full of zeros") }
+        return if promised == .Some(.Tar) && data.len() <= 1_048_576 { unchecked("an empty archive, or its content is lost") } else { damaged("the file is full of zeros") }
     }
+    let .Some(kind) = promised else { return unchecked(OTHER_TYPE) }
     if kind == .Pdf && holds(data[0..std.num.min(data.len(), 1024)], b"%PDF-") { return .Check { kind } }
     // A skippable frame in front of the data; LZ4 files can start with the same mark.
     if kind == .Zstd && data[0] >> 4 == 5 && marked(data, 1, b"\x2a\x4d\x18") { return .Check { kind } }
@@ -104,10 +119,14 @@ pub fn decide(name: [u8], data: [u8]) -> Next {
             return if part == 0 { .Check { kind } } else { unchecked("it is really a part of a split archive") }
         }
     }
-    if other is .Some(what) { return unchecked("it is really $what") }
+    if other is .Some(what) {
+        // Most programs open a picture of another type under any picture's name.
+        let harmless = what == COMPANION || what.ends_with(" picture") && (kind == .Jpeg || kind == .Png || kind == .Gif || kind == .Webp)
+        return unchecked(if harmless { "$OTHER_TYPE: $what" } else { "it is really $what" })
+    }
     // A text with this word in it is a PDF without its first line.
     if is_text(data) && !(kind == .Pdf && holds(data, b"endobj")) { return unchecked("it is really a text file") }
-    if kind == .Sqlite && !plain_database(data) { return unchecked("not readable, maybe locked with a password") }
+    if kind == .Sqlite && !plain_database(data) { return unchecked("not readable: damaged, or locked by its app") }
     damaged(BAD_START)
 }
 
@@ -146,25 +165,39 @@ priv fn id3_len(data: [u8]) -> u64 {
     size + (if data[5] & 16 != 0 { 20 } else { 10 })
 }
 
-priv fn kind_by_name(name: [u8]) -> Option<Kind> {
-    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return .None }
-    if dot == 0 { return .None }
-    for (ending, kind) in ENDINGS {
-        if std.bytes.eq_ignore_ascii_case(name, dot + 1, name.len(), ending) { return .Some(kind) }
+/// What stands behind the last dot of `name`. A dot in front of the whole name only hides the file.
+priv fn ending_of(name: [u8]) -> [u8] {
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    if dot == 0 { name[name.len()..] } else { name[dot + 1..] }
+}
+
+priv fn kind_by_ending(ending: [u8]) -> Option<Kind> {
+    for (known, kind) in ENDINGS {
+        if std.bytes.eq_ignore_ascii_case(ending, 0, ending.len(), known) { return .Some(kind) }
     }
     .None
 }
+
+priv fn is_other_ending(ending: [u8]) -> bool {
+    for known in OTHER_ENDINGS {
+        if std.bytes.eq_ignore_ascii_case(ending, 0, ending.len(), known) { return true }
+    }
+    false
+}
+
+/// Old network drives keep the companion of `photo.jpg` as `.AppleDouble/photo.jpg`.
+priv const COMPANION: str = "a Mac companion file"
 
 /// The name of the well-known type `data` starts like.
 priv fn other_type(data: [u8]) -> Option<str> {
     // Where the mark is, the mark, and the name. The first match counts.
     let marks: [(u64, [u8], str); 44] = [
-        (4, b"ftyphei", "a HEIC file"), (4, b"ftyphev", "a HEIC file"), (4, b"ftypmif1", "a HEIF file"),
-        (4, b"ftypmsf1", "a HEIF file"), (4, b"ftypavi", "an AVIF file"), (4, b"ftypqt", "a QuickTime film"),
-        (4, b"ftypcrx", "a Canon raw photo"), (4, b"ftyp", "an MP4 file"), (4, b"moov", "a QuickTime film"),
-        (0, b"II*\x00", "a TIFF file"), (0, b"MM\x00*", "a TIFF file"), (0, b"8BPS", "a Photoshop file"),
-        (0, b"\x00\x00\x00\x0cjP  ", "a JPEG 2000 file"), (0, b"\x00\x00\x00\x0cJXL ", "a JPEG XL file"),
-        (0, b"\xff\x0a", "a JPEG XL file"), (0, b"\x00\x00\x01\x00", "an icon file"),
+        (4, b"ftyphei", "a HEIC picture"), (4, b"ftyphev", "a HEIC picture"), (4, b"ftypmif1", "a HEIF picture"),
+        (4, b"ftypmsf1", "a HEIF picture"), (4, b"ftypavi", "an AVIF picture"), (4, b"ftypqt", "a QuickTime film"),
+        (4, b"ftypcrx", "a Canon raw picture"), (4, b"ftyp", "an MP4 file"), (4, b"moov", "a QuickTime film"),
+        (0, b"II*\x00", "a TIFF picture"), (0, b"MM\x00*", "a TIFF picture"), (0, b"8BPS", "a Photoshop picture"),
+        (0, b"\x00\x00\x00\x0cjP  ", "a JPEG 2000 picture"), (0, b"\x00\x00\x00\x0cJXL ", "a JPEG XL picture"),
+        (0, b"\xff\x0a", "a JPEG XL picture"), (0, b"\x00\x00\x01\x00", "an icon picture"),
         (0, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "an old Office file"), (0, b"{\\rtf", "an RTF file"),
         (0, b"%!PS", "a PostScript file"), (0, b"<?xml", "an XML file"), (0, b"bplist00", "a settings file"),
         (8, b"WAVE", "a WAV file"), (8, b"AVI ", "an AVI film"), (0, b"RIFF", "a RIFF file"), (8, b"AIF", "an AIFF file"),
@@ -172,9 +205,8 @@ priv fn other_type(data: [u8]) -> Option<str> {
         (0, b"Rar!", "a RAR archive"), (0, b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (0, b"BZh", "a bzip2 file"),
         (0, b"\x1f\x9d", "an old .Z file"), (0, b"\x5d\x00\x00", "an old LZMA file"), (0, b"\x04\x22\x4d\x18", "an LZ4 file"),
         (0, b"PK\x07\x08", "a part of a split archive"), (0, b"PK00", "a part of a split archive"),
-        (0, b"MZ", "a Windows program"), (0, b"#!", "a script"), (0, b"MSCF", "a cabinet archive"), (0, b"II\xbc", "a JPEG XR file"),
-        // Old network drives keep the companion of `photo.jpg` as `.AppleDouble/photo.jpg`.
-        (0, b"\x00\x05\x16", "a Mac companion file"), (0, b"book\x00\x00\x00\x00mark", "a Mac alias"),
+        (0, b"MZ", "a Windows program"), (0, b"#!", "a script"), (0, b"MSCF", "a cabinet archive"), (0, b"II\xbc", "a JPEG XR picture"),
+        (0, b"\x00\x05\x16", COMPANION), (0, b"book\x00\x00\x00\x00mark", "a Mac alias"),
         (0, b"\xff\xfe", "a text file"), (0, b"\xfe\xff", "a text file"),
     ]
     for (at, mark, what) in marks {
@@ -182,7 +214,7 @@ priv fn other_type(data: [u8]) -> Option<str> {
     }
     // The marks of these two are too short to stand alone.
     if data.len() >= 18 && std.bytes.starts_with(data, b"BM") && std.bytes.load_u32_le(data, 6) == 0 && std.bytes.load_u32_le(data, 14) < 256 {
-        return .Some("a BMP file")
+        return .Some("a BMP picture")
     }
     if data.len() >= 3 && data[0] == 0xff && data[1] & 0xe0 == 0xe0 && data[1] & 6 != 0 && data[2] & 0xf0 != 0xf0 && data[2] & 12 != 12 {
         return .Some("an MP3 file")

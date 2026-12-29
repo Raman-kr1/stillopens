@@ -50,7 +50,7 @@ priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } 
 test "whole files are good, a locked one can't be checked" {
     provide { std.sys.Host } {
         for name in ["plain", "packed", "web", "photos"] { assert check(fixture(name)?) == .Good }
-        assert check(fixture("locked")?) == .Unchecked { why: "locked with a password" }
+        assert check(fixture("locked")?) == .Unchecked { why: "protected with a password" }
     }
 }
 
@@ -143,6 +143,14 @@ test "a table that is wrong but not needed is fine" {
             assert check(swap(rows, b"trailer", std.bytes.of_str("$place 00000 n \ntrailer"))) == .Good
         }
         assert check(wipe(plain, b"xref\n0 13", b"trailer")) == damaged("the inner list of its parts is damaged, it may still open")
+    }
+}
+
+test "a web header in front moves the tables, and that is fine" {
+    provide { std.sys.Host } {
+        for name in ["plain", "packed", "web", "photos"] {
+            assert check(join(b"Content-Type: application/pdf\r\n\r\n", fixture(name)?)) == .Good
+        }
     }
 }
 

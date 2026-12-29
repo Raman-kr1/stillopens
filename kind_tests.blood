@@ -38,9 +38,9 @@ test "content decides, whatever the name says" {
 }
 
 test "a known name with unknown content" {
-    let names: [str; 23] = [
+    let names: [str; 26] = [
         "jpg", "jpeg", "png", "gif", "webp", "zip", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "jar",
-        "pdf", "flac", "sqlite", "sqlite3", "gz", "tgz", "xz", "zst", "tar",
+        "pdf", "flac", "sqlite", "sqlite3", "gz", "tgz", "xz", "zst", "tar", "docm", "xlsm", "pptm",
     ]
     let garbage = padded(b"\x81\x82\x83")
     let zeros = std.bytes.Bytes.zeroed(3_000_000)
@@ -50,7 +50,7 @@ test "a known name with unknown content" {
             assert verdict_of(name, []) == if sqlite { "unchecked: the file is empty, as a new database is" } else { "damaged: the file is empty" }
             assert verdict_of(name, zeros.view_of()) == "damaged: the file is full of zeros"
             assert verdict_of(name, garbage.view_of()) == if ending == "tar" { "unchecked: other type" }
-                else if sqlite { "unchecked: not readable, maybe locked with a password" }
+                else if sqlite { "unchecked: not readable: damaged, or locked by its app" }
                 else { "damaged: the beginning of the file is damaged" }
         }
     }
@@ -63,6 +63,16 @@ test "other names promise nothing" {
         assert verdict_of(name, zeros.view_of()) == "unchecked: other type"
         assert verdict_of(name, b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X") == "unchecked: other type"
         assert verdict_of(name, b"hello") == "unchecked: other type"
+    }
+}
+
+test "a file that can't be checked can still be empty" {
+    let zeros = std.bytes.Bytes.zeroed(5000)
+    for name in ["a.mp4", "IMG_1.HEIC", "a.b.mp3", "letter.doc"] {
+        assert verdict_of(name, []) == "damaged: the file is empty"
+        assert verdict_of(name, zeros.view_of()) == "damaged: the file is full of zeros"
+        assert verdict_of(name, padded(b"\x81\x82\x83").view_of()) == "unchecked: other type"
+        assert verdict_of("._$name", []) == "unchecked: other type"
     }
 }
 
@@ -86,10 +96,10 @@ test "an empty tar archive is only zeros" {
 
 test "well-known other types with a wrong name are not damaged" {
     let samples: [([u8], str); 29] = [
-        (b"\x00\x00\x00\x18ftypheic", "a HEIC file"), (b"\x00\x00\x00\x18ftypmif1", "a HEIF file"),
-        (b"\x00\x00\x00\x18ftypavif", "an AVIF file"), (b"\x00\x00\x00\x18ftypisom", "an MP4 file"),
-        (b"\x00\x00\x00\x18ftypqt  ", "a QuickTime film"), (b"II*\x00", "a TIFF file"), (b"MM\x00*", "a TIFF file"),
-        (b"BM\x99\x99\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00", "a BMP file"),
+        (b"\x00\x00\x00\x18ftypheic", "a HEIC picture"), (b"\x00\x00\x00\x18ftypmif1", "a HEIF picture"),
+        (b"\x00\x00\x00\x18ftypavif", "an AVIF picture"), (b"\x00\x00\x00\x18ftypisom", "an MP4 file"),
+        (b"\x00\x00\x00\x18ftypqt  ", "a QuickTime film"), (b"II*\x00", "a TIFF picture"), (b"MM\x00*", "a TIFF picture"),
+        (b"BM\x99\x99\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00", "a BMP picture"),
         (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "an old Office file"),
         (b"<!DOCTYPE html>\n", "a web page"), (b"\r\n <HTML>", "a web page"), (b"\xef\xbb\xbf<html>", "a web page"),
         (b"RIFF\x99\x99\x99\x99WAVEfmt ", "a WAV file"), (b"RIFF\x99\x99\x99\x99AVI LIST", "an AVI film"),
@@ -98,12 +108,14 @@ test "well-known other types with a wrong name are not damaged" {
         (b"7z\xbc\xaf\x27\x1c", "a 7z archive"), (b"BZh91AY", "a bzip2 file"), (b"\xff\xfeh\x00i\x00", "a text file"),
         (b"MZ\x90\x00", "a Windows program"), (b"PK\x07\x08PK\x03\x04", "a part of a split archive"), (b"%!PS-Adobe-3.0", "a PostScript file"),
         (b"\x00\x05\x16\x07\x00\x02\x00\x00", "a Mac companion file"), (b"book\x00\x00\x00\x00mark", "a Mac alias"),
-        (b"MSCF\x00\x00\x00\x00", "a cabinet archive"), (b"II\xbc\x01", "a JPEG XR file"),
+        (b"MSCF\x00\x00\x00\x00", "a cabinet archive"), (b"II\xbc\x01", "a JPEG XR picture"),
     ]
     for (start, what) in samples {
         let data = padded(start)
         for name in ["a.jpg", "a.docx", "a.pdf", "a.gz", "a.sqlite"] {
-            assert verdict_of(name, data.view_of()) == "unchecked: it is really $what"
+            // A picture opens under the name of another picture too, so nobody needs to hear about it.
+            let harmless = what == "a Mac companion file" || what.ends_with(" picture") && name == "a.jpg"
+            assert verdict_of(name, data.view_of()) == if harmless { "unchecked: other type: $what" } else { "unchecked: it is really $what" }
         }
         assert verdict_of("a.tar", data.view_of()) == "unchecked: other type"
         assert verdict_of("a.dat", data.view_of()) == "unchecked: other type"
@@ -143,7 +155,7 @@ test "a FLAC file may start with an ID3 tag" {
 test "locked files are not damaged" {
     let office = padded(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
     for letter in b"EncryptedPackage" { office.push_byte(letter); office.push_byte(0) }
-    assert verdict_of("a.docx", office.view_of()) == "unchecked: locked with a password"
+    assert verdict_of("a.docx", office.view_of()) == "unchecked: protected with a password"
     assert verdict_of("a.pdf", office.view_of()) == "unchecked: it is really an old Office file"
 
     // A database header whose first 16 bytes are broken, but not the small numbers behind them.
@@ -153,7 +165,7 @@ test "locked files are not damaged" {
     base.copy_from_slice(56, b"\x00\x00\x00\x01", 0, 4)
     assert verdict_of("a.sqlite", base.view_of()) == "damaged: the beginning of the file is damaged"
     base.set(44, 0x81)
-    assert verdict_of("a.sqlite", base.view_of()) == "unchecked: not readable, maybe locked with a password"
+    assert verdict_of("a.sqlite", base.view_of()) == "unchecked: not readable: damaged, or locked by its app"
     let start_lost = padded(std.bytes.Bytes.zeroed(512).view_of())
     assert verdict_of("a.sqlite", start_lost.view_of()) == "damaged: the beginning of the file is damaged"
 }

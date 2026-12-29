@@ -1,9 +1,9 @@
-/// The worker: a copy of this program that reads one path per line and answers each with one line.
+/// The worker: a copy of this program that reads one path per line, in hex, and answers each with one line.
 /// Every file is checked here, so a crash or an endless loop costs that one file and not the run.
 namespace stillopens
 
-/// In front of a path: read the whole file once before the check. No written path starts like this.
-pub const READ_FIRST: str = "\\!"
+/// In front of a path: read the whole file once before the check.
+pub const READ_FIRST: str = "!"
 
 /// macOS sets this flag on a file or folder whose content is only in the cloud. Opening it would
 /// download it.
@@ -11,62 +11,44 @@ priv const SF_DATALESS: u32 = 0x4000_0000
 
 pub fn is_in_cloud(st: std.sys.CStat) -> bool { std.sys.stat_flags(st) & SF_DATALESS != 0 }
 
-/// `path` on one line, whatever bytes it holds.
-pub fn write_path(path: [u8], mut out: std.bytes.Bytes) {
-    for b in path {
-        match b {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push_byte(b),
-        }
-    }
-}
-
-/// The path `write_path` wrote. A `\` in front of any other byte stands for itself.
-pub fn read_path(line: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(line.len())
-    let at: u64 = 0
-    while at < line.len() {
-        let next: u8 = if line[at] == '\\' && at + 1 < line.len() { line[at + 1] } else { 0 }
-        let byte: Option<u8> = match next { '\\' => .Some('\\'), 'n' => .Some('\n'), 'r' => .Some('\r'), _ => .None }
-        out.push_byte(byte ?? line[at])
-        at += if byte is .Some(_) { 2 } else { 1 }
-    }
-    out
-}
-
 /// Answers every path on standard input until it ends.
-pub fn work() needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.io.TooLong } {
+pub fn work() needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.io.TooLong, std.Malformed } {
     let requests = std.io.StdinLineReader.new(std.io.Options.default())
-    while requests.next_line_bytes()? is .Some(line) {
-        let read_first = std.bytes.starts_with(line, READ_FIRST)
-        let path = read_path(line[if read_first { READ_FIRST.len() } else { 0 }..])
-        std.sys.Stdio.write_out(look_at(path.view_of(), read_first).line())?
+    while requests.next_line()? is .Some(line) {
+        let read_first = line.starts_with(READ_FIRST)
+        let path = std.enc.hex_decode_vec(line[if read_first { READ_FIRST.len() } else { 0 }..])?
+        std.sys.Stdio.write_out(look_at(path, read_first).line())?
     }
 }
 
 /// Checks the file at `path`.
-priv fn look_at(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } {
-    try { look_into(path, read_first)? } catch { std.os.Errno { code } => Answer.trouble(code, "file") }
+priv fn look_at(path: [u8], read_first: bool) -> Answer needs { std.sys.Clock, std.os.Libc } {
+    try { look_into(path, read_first)? } catch { std.os.Errno { code } => Answer.trouble(code) }
 }
 
-priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } fails { std.os.Errno } {
+priv fn look_into(path: [u8], read_first: bool) -> Answer needs { std.sys.Clock, std.os.Libc } fails { std.os.Errno } {
     let st = stat_file(path)?
     if is_in_cloud(st) { return Answer.of("", .Unchecked { why: IN_CLOUD }) }
+    let answer = try { look_inside(path, read_first)? } catch { std.os.Errno { code } => Answer.trouble(code) }
+    if answer.outcome != .Damaged && answer.outcome != .Error { return answer }
+    // While another program writes the file, half of its change can look broken. Give it time to go on.
+    if is_new(st) { std.sys.Clock.sleep(std.time.millis(1000)) }
+    if same(st, stat_file(path)?) { answer } else { Answer.of(answer.kind, .Unchecked { why: "another program changed it during the check" }) }
+}
+
+priv fn look_inside(path: [u8], read_first: bool) -> Answer needs { std.os.Libc } fails { std.os.Errno } {
     let map = map_file(path, read_first)?
     defer { let _ = try map.close() }
     let data: [u8] = map.view_of()
-    let kind: Kind = match decide(name_of(path), data) {
-        .Check { kind } => kind,
-        .Done { verdict } => return Answer.of("", if data.len() == 0 && has_resources(path) { .Unchecked { why: OTHER_TYPE } } else { verdict }),
+    match decide(name_of(path), data) {
+        .Check { kind } => Answer.of(kind.name(), if kind == .Sqlite { check_database(path, data)? } else { check(kind, data, []) }),
+        .Done { verdict } => Answer.of("", if data.len() == 0 && has_resources(path) { .Unchecked { why: OTHER_TYPE } } else { verdict }),
     }
-    let verdict = if kind == .Sqlite { check_database(path, data)? } else { check(kind, data, []) }
-    // Another program is writing this file, so what looks broken can be half of a change.
-    if verdict is .Damaged { .. } && !same(st, stat_file(path)?) {
-        return Answer.of(kind.name(), .Unchecked { why: "another program changed it during the check" })
-    }
-    Answer.of(kind.name(), verdict)
+}
+
+/// Whether the file changed in the last minute.
+priv fn is_new(st: std.sys.CStat) -> bool needs { std.sys.Clock } {
+    std.sys.stat_meta(st).modified.ns > std.sys.Clock.wall().ns - 60_000_000_000
 }
 
 /// Whether the file at `path` has a second part, the resource fork. An alias from an old Mac keeps

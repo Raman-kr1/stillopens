@@ -223,7 +223,7 @@ test "some databases can't be checked" {
         // With a password only the start is readable, and each page keeps some bytes for a check value.
         d[20] = 32
         for i in 24..d.len() { d[i] = (i * i % 251).to_u8() }
-        assert check(d, []) == unchecked("locked with a password")
+        assert check(d, []) == unchecked("protected with a password")
     }
 }
 
