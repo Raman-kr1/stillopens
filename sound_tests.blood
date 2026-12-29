@@ -1,0 +1,119 @@
+namespace stillopens.sound
+
+priv const NAMES: [str; 7] = ["mono", "stereo", "fine", "tags", "pipe", "id3", "unpacked"]
+
+/// Reads a test file; `blood test` runs in the package's folder. testdata/sound/make.sh made them.
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/sound/$name.flac")? }
+
+priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+priv fn unchecked(why: str) -> stillopens.Verdict { .Unchecked { why: why.clone() } }
+
+priv fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// `data` with other bytes from `at` on.
+priv fn patch(data: [u8], at: u64, bytes: [u8]) -> Vec<u8> { join(join(data[..at], bytes), data[at + bytes.len()..]) }
+
+/// Where the first block of sound starts.
+priv fn first_block(data: [u8]) -> u64 { std.bytes.find(data, 0, data.len(), b"\xff\xf8") }
+
+test "healthy sound is good" {
+    provide { std.sys.Host } {
+        for name in NAMES { assert check(load(name)?) == .Good }
+    }
+}
+
+test "sound that stops early is not good" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let data = load(name)?
+            for n in 0..data.len() {
+                // This file does not know its length. It is complete after its header, like a recording
+                // of nothing, and after every block.
+                if name == "pipe" && (n == 86 || n == 446 || n == 807) { continue }
+                // Only the tag behind the sound is missing.
+                if name == "id3" && n >= data.len() - 128 { continue }
+                if check(data[..n]) == .Good { std.test.fail_msg("$name is good after $n of ${data.len()} bytes") }
+            }
+            for i in data.len() / 2..data.len() { data[i] = 0 }
+            assert check(data) == damaged("the rest of the file is only zeros")
+        }
+    }
+}
+
+test "every changed byte of the sound is noticed" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let data = load(name)?
+            let sound = first_block(data)
+            let end = data.len() - if name == "id3" { 128 } else { 0 }
+            for at in 0..data.len() {
+                let old = data[at]
+                data[at] = old ^ (1 << (at % 8).to_u8())
+                // Tags, pictures and the seek table have no checksum, but must not stop the checker.
+                if check(data) == .Good && at >= sound && at < end { std.test.fail_msg("$name is good with another byte at $at") }
+                data[at] = old
+            }
+        }
+    }
+}
+
+test "odd but healthy sound" {
+    provide { std.sys.Host } {
+        let stereo = load("stereo")?
+        assert check(join(stereo, b"left over")) == .Good
+        // Wrong sizes of the smallest and largest block, no MD5, words in the padding.
+        assert check(patch(stereo, 12, b"\x00\x00\x01\x00\x00\x02")) == .Good
+        assert check(patch(stereo, 26, ZEROS[0..16])) == .Good
+        assert check(patch(stereo, first_block(stereo) - 9, b"left over")) == .Good
+        // A tag of 5 bytes with a copy of its head behind it.
+        assert check(join(b"ID3\x04\x00\x10\x00\x00\x00\x05words3DI\x04\x00\x10\x00\x00\x00\x05", stereo)) == .Good
+        // Without a known length, only a tag may follow the sound.
+        let pipe = load("pipe")?
+        assert check(join(pipe, b"TAGwords")) == .Good
+        assert check(join(pipe, b"APETAGEXwords")) == .Good
+        assert check(join(pipe, b"left over")) == damaged("sound data is damaged")
+    }
+}
+
+test "damaged sound" {
+    provide { std.sys.Host } {
+        let stereo = load("stereo")?
+        assert check(stereo[..stereo.len() - 9]) == damaged("the end of the file is missing")
+        assert check(patch(stereo, stereo.len() - 9, b"x")) == damaged("sound data is damaged")
+        // Every block is fine, but it is not the sound that went in.
+        assert check(patch(stereo, 26, b"x")) == damaged("sound data is damaged, the sound still plays")
+    }
+}
+
+test "sound that can't be checked" {
+    provide { std.sys.Host } {
+        let mono = load("mono")?
+        assert check(join(b"ID3\x03\x00\x00\x00\x00\x00\x05words", mono[4..])) == unchecked("no FLAC sound behind the tag")
+        // No sample rate.
+        assert check(patch(mono, 18, b"\x00\x00\x00")) == unchecked("an unknown kind of FLAC")
+        let stereo = load("stereo")?
+        assert check(join(mono[..first_block(mono)], stereo[first_block(stereo)..])) == unchecked("the kind of sound changes inside the file")
+        // Cut after the first block, as `ffmpeg -c copy` does.
+        let second = std.bytes.find(stereo, first_block(stereo) + 1, stereo.len(), b"\xff\xf8")
+        assert check(stereo[..second]) == unchecked("the sound is shorter than the file says")
+    }
+}
+
+test "finding the end of a block has a limit" {
+    provide { std.sys.Host } {
+        // The two bytes that start a block come up everywhere in this sound.
+        let data = load("unpacked")?
+        let rest = data[first_block(data)..]
+        let decoder = flac.Decoder.from_streaminfo(data[8..42])?
+        let pcm: Vec<u8> = []
+        let few: u64 = 8
+        assert unpack_block(rest, mut decoder, mut pcm, mut few) == 0 && few == 0
+        let enough: u64 = 99
+        assert unpack_block(rest, mut decoder, mut pcm, mut enough) > 160
+        assert pcm.len() == 160
+    }
+}
