@@ -1,0 +1,227 @@
+/// The PDF files come from `testdata/document`, made by its `make.sh`. `blood test` runs in the package
+/// folder, so their paths start there.
+namespace stillopens.document
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/document/$name.pdf")? }
+
+priv fn zlib(text: [u8]) -> Vec<u8> { std.compress.deflate.deflate_zlib(text) }
+
+/// A PDF with one healthy packed part and the given one. Its table is missing, which readers repair.
+priv fn pdf(dictionary: str, data: [u8]) -> Vec<u8> {
+    let good = zlib(b"Nothing is wrong here.")
+    let out: Vec<u8> = []
+    out.push_str("%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode /Length ${good.len()} >>\nstream\n")
+    out.push_bytes(good)
+    out.push_str("\nendstream\nendobj\n2 0 obj\n<< $dictionary >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream\nendobj\ntrailer\n<< /Size 3 >>\nstartxref\n0\n%%EOF\n")
+    out
+}
+
+/// The same with a packed part.
+priv fn packed(data: [u8]) -> Vec<u8> { pdf("/Filter /FlateDecode /Length ${data.len()}", data) }
+
+priv fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+/// `data` with the first `old` replaced.
+priv fn swap(data: [u8], old: [u8], new: [u8]) -> Vec<u8> {
+    let at = std.bytes.find(data, 0, data.len(), old)
+    assert at < data.len()
+    join(join(data[..at], new), data[at + old.len()..])
+}
+
+/// `data` with zeros from the first `from` up to the next `to`.
+priv fn wipe(data: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let start = std.bytes.find(data, 0, data.len(), from)
+    let end = std.bytes.find(data, start, data.len(), to)
+    assert end < data.len()
+    let out: Vec<u8> = []
+    for i in 0..data.len() { out.push(if i >= start && i < end { 0 } else { data[i] }) }
+    out
+}
+
+priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+
+test "whole files are good, a locked one can't be checked" {
+    provide { std.sys.Host } {
+        for name in ["plain", "packed", "web", "photos"] { assert check(fixture(name)?) == .Good }
+        assert check(fixture("locked")?) == .Unchecked { why: "locked with a password" }
+    }
+}
+
+test "a file without its end is damaged" {
+    provide { std.sys.Host } {
+        for name in ["plain", "packed", "web", "photos", "locked"] {
+            let data = fixture(name)?
+            let last = std.bytes.rfind(data, b"%%EOF") ?? 0
+            for n in 5..data.len() {
+                if check(data.view_of()[..n]) is .Damaged { .. } { continue }
+                // Nothing is lost when only the end mark is gone, or only the line end behind it. The same is
+                // true for the end of the older version inside `photos`, until the next object begins.
+                let mark = std.bytes.rfind(data.view_of()[..std.num.min(n + 6, data.len())], b"%%EOF") ?? 0
+                assert mark == last || name == "photos"
+                assert n == mark - 1 || n == mark || (n >= mark + 5 && std.bytes.find(data, mark, n, b"obj") == n)
+            }
+        }
+    }
+}
+
+test "a changed byte never stops the check, and is found in packed parts" {
+    provide { std.sys.Host } {
+        for name in ["plain", "packed", "web", "photos", "locked"] {
+            let data = fixture(name)?
+            let room = new_room()
+            // The packed part that `i` is in, or the next one.
+            let (from, to) = (0u64, 0u64)
+            let content: Vec<u8> = []
+            for i in 5..data.len() {
+                if i >= to && name != "locked" {
+                    from = std.num.min(std.bytes.find(data, i, data.len(), b"stream\nx") + 7, data.len())
+                    to = std.bytes.find(data, from, data.len(), b"endstream")
+                    if from < to { assert unpack(data.view_of()[from..to], [.Flate], mut room) is .Checked { .. } }
+                    content = room.out.clone()
+                }
+                let old = data[i]
+                data[i] = old ^ (1u8 << (i % 8).to_u8())
+                let found = check(data)
+                if found == .Good && from <= i && i < to {
+                    // A few bits change nothing: unused ones at the end, or a copy from another equal place.
+                    assert unpack(data.view_of()[from..to], [.Flate], mut room) is .Checked { .. } || i + 5 > to
+                    assert room.out == content
+                }
+                data[i] = old
+            }
+        }
+    }
+}
+
+test "a lost block is found wherever it is" {
+    provide { std.sys.Host } {
+        for name in ["plain", "packed", "web"] {
+            let data = fixture(name)?
+            // Every fourth place keeps this fast.
+            for i in 4..(data.len() - 300) / 4 {
+                let hurt = data.clone()
+                for k in 4 * i..4 * i + 300 { hurt[k] = 0 }
+                assert check(hurt) is .Damaged { .. }
+            }
+        }
+    }
+}
+
+test "lost objects are counted by the tables" {
+    provide { std.sys.Host } {
+        let plain = fixture("plain")?
+        assert check(wipe(plain, b"3 0 obj", b"4 0 obj")) == damaged("1 of 12 parts is damaged")
+        assert check(wipe(plain, b"3 0 obj", b"5 0 obj")) == damaged("2 of 12 parts are damaged")
+        assert check(wipe(fixture("packed")?, b"12 0 obj", b"13 0 obj")) == damaged("1 of 7 parts is damaged")
+    }
+}
+
+test "a table that is wrong but not needed is fine" {
+    provide { std.sys.Host } {
+        let plain = fixture("plain")?
+        // Everything stands 7 bytes further on.
+        assert check(swap(plain, b"1 0 obj", b"%moved\n1 0 obj")) == .Good
+        assert check(swap(plain, b"startxref\n", b"startxref\n1")) == .Good
+        // Object 13 never existed: at place 0, inside another object, or behind the end.
+        for place in ["0000000000", "0000000200", "0000999999"] {
+            let rows = swap(plain, b"xref\n0 13", b"xref\n0 14")
+            assert check(swap(rows, b"trailer", std.bytes.of_str("$place 00000 n \ntrailer"))) == .Good
+        }
+        assert check(wipe(plain, b"xref\n0 13", b"trailer")) == damaged("the inner list of its parts is damaged, it may still open")
+    }
+}
+
+test "a bad checksum or an early end counts, unless the writer never gets it right" {
+    let good = zlib(b"The checksum is the last four bytes.")
+    let text = good.view_of()[..good.len() - 4]
+    let sum = good.view_of()[good.len() - 4..]
+    assert check(packed(good)) == .Good
+    // Missing, cut short, zeros, back to front.
+    let tails: [[u8]] = [[], [sum[0]], [0, 0, 0, 0], [sum[3], sum[2], sum[1], sum[0]]]
+    for tail in tails { assert check(packed(join(text, tail))) == .Good }
+    let first = zlib(b"Nothing is wrong here.")
+    for cut in [4u64, 6] {
+        let end: [u8] = if cut == 4 { b"1234" } else { [] }
+        let wrong = packed(join(good.view_of()[..good.len() - cut], end))
+        assert check(wrong) == damaged("1 of 2 parts is damaged")
+        // Now the healthy part gets the same mistake.
+        assert check(swap(wrong, first, join(first.view_of()[..first.len() - cut], end))) == .Good
+    }
+}
+
+test "sloppy packed parts are fine" {
+    let data = zlib(b"Readers don't mind.")
+    let n = data.len()
+    // The length is too short, too long, negative, enormous, somewhere else, or missing.
+    for length in ["/Length 1", "/Length ${n + 5}", "/Length -1", "/Length 18446744073709551615", "/Length 9 0 R", ""] {
+        assert check(pdf("/Filter /FlateDecode $length", data)) == .Good
+    }
+    assert check(packed(join(b"\n", data))) == .Good
+    assert check(packed(join(data, b"\r\n"))) == .Good
+    // Pushed out, but never said to be the last block.
+    assert check(packed(b"\x78\x01\x00\x02\x00\xfd\xffHi\x00\x00\x00\xff\xff")) == .Good
+    // The last of two equal keys counts.
+    assert check(pdf("/Filter /LZWDecode /Filter [/FlateDecode] /Length $n", data)) == .Good
+    // Written as text, then packed; filters that can't be checked; data in another file.
+    assert check(pdf("/Filter [/A85 /Fl]", b"Gao-pat+u5bu7.a<[^PA.+&+s1e%ZA~>")) == .Good
+    assert check(pdf("/Filter /JPXDecode", b"?")) == .Good
+    assert check(pdf("/F (other.bin) /Filter /FlateDecode", b"?")) == .Good
+    for (old, new) in [("stream\n", "stream\r"), ("stream\n", "stream \r\n"), ("\nendstream", ""), ("\nendobj", ""), ("\nendstream\nendobj", "")] {
+        assert check(swap(packed(data), std.bytes.of_str(old), std.bytes.of_str(new))) == .Good
+    }
+}
+
+test "sloppy text is fine" {
+    let data = pdf("/Title (Smile)", b"")
+    for new in [
+        // An unmarked bracket, so that the text seems to go on; letters that aren't English; filled up with zeros.
+        b"(Smile :( \x01\x02 >> /\x03 )".to_vec(), b"(Smile) /Gr\xf6\xdfe 1".to_vec(), join(join(b"(Smile", [0u8; 99]), b")"),
+    ] { assert check(swap(data, b"(Smile)", new)) == .Good }
+    for end in ["", "%EOF", "%%EOF\n\0\0\0 anything"] {
+        provide { std.sys.Host } { assert check(swap(fixture("plain")?, b"%%EOF\n", std.bytes.of_str(end))) == .Good }
+    }
+    // Bytes where letters for them should be.
+    let trailer = join(join(b"/Size 3 /ID [<", [0x9eu8; 16]), b">]")
+    for new in [b"/Size 3 /Encrypt null".to_vec(), trailer] { assert check(swap(data, b"/Size 3", new)) == .Good }
+}
+
+test "a description that isn't packed can have two bytes for each letter, and room at its end" {
+    let wide: Vec<u8> = [0xfe, 0xff]
+    for c in b"<x>Two bytes for each letter, and one of them is zero.</x>" { wide.push(0); wide.push(c) }
+    assert check(pdf("/Type /Metadata", wide)) == .Good
+    let text = join(b"<x></x>\n", [0u8; 99])
+    assert check(pdf("/Type /Metadata", text)) == .Good
+    assert check(pdf("/Type /Metadata", join(text, b"<?xpacket end=\"w\"?>"))) == .Good
+    assert check(pdf("/Type /Metadata", join(text, b"</x>"))) == damaged("extra information is damaged, the file still opens")
+    assert check(pdf("/Type /Metadata", join(b"<x>", [1u8; 32]))) == damaged("extra information is damaged, the file still opens")
+}
+
+test "the reason says what is damaged" {
+    let data = zlib(b"Now the last bytes are missing.")
+    let cut = data.view_of()[..data.len() - 9]
+    assert check(pdf("/Filter /FlateDecode", cut)) == damaged("1 of 2 parts is damaged")
+    assert check(pdf("/Subtype /Image /Filter /FlateDecode", cut)) == damaged("picture data is damaged")
+    assert check(pdf("/N 3 /Filter /FlateDecode", cut)) == damaged("extra information is damaged, the file still opens")
+    assert check(pdf("/Type /XRef /Filter /FlateDecode", cut)) == damaged("1 of 2 parts is damaged")
+    assert check(pdf("/Filter [/A85 /Fl]", b"Gao-pat+u5bu7.a<[^PA")) == damaged("1 of 2 parts is damaged")
+    assert check(pdf("/Filter /A85", b"\x01")) == damaged("1 of 2 parts is damaged")
+    assert check(swap(pdf("/Kind 5", b""), b"5", [1u8; 32])) == damaged("1 of 2 parts is damaged")
+    assert judge(b"%PDF-1.7", Walk { has_end: true, has_start: true, too_big: true }) == .Unchecked { why: "too big to unpack here" }
+}
+
+test "hostile numbers in a table never stop the check" {
+    let rows = zlib([1u8; 99])
+    let big = "18446744073709551615"
+    for widths in ["1 2 1", "8 8 8", "0 8 0", "0 0 0", "1 $big 1", "-1 2 1", "1"] {
+        for ranges in ["", "/Index [0 $big]", "/Index [999999999999999999 9 0 9]", "/Index [-1 -1 1]", "/DecodeParms << /Predictor 12 /Columns $big >>"] {
+            assert check(pdf("/Type /XRef /W [$widths] $ranges /Prev $big /Filter /FlateDecode", rows)) == .Good
+        }
+    }
+}

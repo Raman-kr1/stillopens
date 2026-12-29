@@ -1,0 +1,117 @@
+/// Unpacks the data of one stream to see whether it is whole.
+namespace stillopens.document
+
+@derive(Copy)
+priv enum Unpacked {
+    /// Nothing proves damage.
+    Fine,
+    /// The checksum fits. The data takes this many bytes.
+    Checked { used: u64 },
+    /// It unpacks, but stops early, or the checksum behind it is another one.
+    Wrong,
+    Broken,
+    TooBig,
+}
+
+/// Buffers that every stream uses again.
+priv struct Room { text: Vec<u8> = [], out: Vec<u8> = [], tables: std.compress.deflate.InflateScratch }
+
+priv fn new_room() -> Room { Room { tables: std.compress.deflate.InflateScratch.new() } }
+
+/// Undoes the filters that can be checked. Nothing is known about the others, so they are fine.
+priv fn unpack(packed: [u8], filters: [Filter], mut room: Room) -> Unpacked {
+    // Some writers put one line end too many in front of the data; none of these filters starts so.
+    let data = std.bytes.trim_ascii_start(packed)
+    let from = packed.len() - data.len()
+    if filters.len() == 0 || data.len() == 0 { return .Fine }
+    let then: Filter = if filters.len() > 1 { filters[1] } else { .Other }
+    match filters[0] {
+        .Flate => match inflate(data, mut room.tables, mut room.out) {
+            .Checked { used } => if then == .Jpeg && jpeg(room.out) is .Broken { .Broken } else { .Checked { used: from + used } },
+            other => other,
+        },
+        .Ascii85 => {
+            if !from_ascii85(data, mut room.text) { return .Broken }
+            if then == .Jpeg { return jpeg(room.text) }
+            if then != .Flate { return .Fine }
+            match inflate(room.text, mut room.tables, mut room.out) {
+                .Checked { .. } => .Checked { used: packed.len() },
+                other => other,
+            }
+        },
+        .Jpeg => jpeg(data),
+        .Other => .Fine,
+    }
+}
+
+priv fn jpeg(data: [u8]) -> Unpacked { if stillopens.photo.check(data) is .Damaged { .. } { .Broken } else { .Fine } }
+
+priv fn inflate(data: [u8], mut tables: std.compress.deflate.InflateScratch, mut out: Vec<u8>) -> Unpacked {
+    // Two bytes in front and nothing behind them: an empty stream.
+    if data.len() < 3 { return .Fine }
+    if data[0] & 15 != 8 || std.bytes.load_u16_be(data, 0) % 31 != 0 { return .Broken }
+    out.clear()
+    let options = std.compress.deflate.Options { max_out: stillopens.MAX_UNPACKED, max_blocks: std.u64.MAX }
+    let read = try std.compress.deflate.inflate_consumed_with_scratch_into(data[2..], options, std.compress.deflate.WINDOW, mut tables, mut out)
+    let used = match read {
+        .Ok(read) => 2 + read.consumed,
+        .Err(.OutputTooLarge) => return .TooBig,
+        // Some writers push the last block out but never say that it was the last.
+        .Err(.Truncated) => return if std.bytes.ends_with(std.bytes.trim_ascii_end(data), b"\x00\x00\xff\xff") { .Fine } else { broken_or_wrong(data) },
+        .Err(_) => return .Broken,
+    }
+    let sum = std.compress.deflate.adler32(out)
+    let tail = data[used..]
+    // Readers ignore the checksum, so nobody notices writers that store it back to front, ...
+    if tail.len() >= 4 && (std.bytes.load_u32_be(tail, 0) == sum || std.bytes.load_u32_le(tail, 0) == sum) { return .Checked { used: used + 4 } }
+    // ... leave it out, cut it short, or write zeros.
+    let whole: [u8; 4] = [(sum >> 24).to_u8(), (sum >> 16).to_u8(), (sum >> 8).to_u8(), sum.to_u8()]
+    if std.bytes.starts_with(whole, std.bytes.trim_ascii_end(tail)) { return .Fine }
+    // More than a checksum and a line end left over: the data ends at the wrong place.
+    if tail.len() > 8 { return .Broken }
+    if tail.len() >= 4 && std.bytes.load_u32_be(tail, 0) == 0 && !std.bytes.ends_with(data[..used], ZEROS) { .Fine } else { broken_or_wrong(data) }
+}
+
+/// Packed data with a long run of zeros is rare. If something else is wrong too, a block is lost.
+priv fn broken_or_wrong(data: [u8]) -> Unpacked { if std.bytes.find(data, 0, data.len(), ZEROS) < data.len() { .Broken } else { .Wrong } }
+
+/// Unpacks data that is written as text, five letters for four bytes. False: a letter that can't be there.
+priv fn from_ascii85(data: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    let word: u64 = 0
+    let have: u64 = 0
+    for c in data {
+        if c == '~' { break }
+        if is_space(c) { continue }
+        if c == 'z' && have == 0 { out.push_u32_be(0); continue }
+        if c < '!' || c > 'u' { return false }
+        word = word * 85 + (c - '!').to_u64()
+        have += 1
+        if have < 5 { continue }
+        if word > std.u32.MAX.to_u64() { return false }
+        out.push_u32_be(word.to_u32())
+        word = 0
+        have = 0
+    }
+    if have < 2 { return true }
+    for _ in have..5 { word = word * 85 + 84 }
+    let last = std.num.min(word, std.u32.MAX.to_u64())
+    for i in 1..have { out.push((last >> (32 - 8 * i)).to_u8()) }
+    true
+}
+
+/// Whether a text that isn't packed holds a lost disk block: zeros, or bytes that no text has. A few of
+/// those are only sloppy, and a text with two bytes for each letter is full of them.
+priv fn is_garbage(text: [u8]) -> bool {
+    let zeros = std.bytes.find(text, 0, text.len(), ZEROS)
+    if zeros < text.len() {
+        let rest = zeros
+        while rest < text.len() && is_space(text[rest]) { rest += 1 }
+        // Free room behind the last line is normal, though it should be spaces.
+        return !std.bytes.ends_with(std.bytes.trim_ascii_end(text[..zeros]), b">") || (rest < text.len() && !std.bytes.starts_with(text[rest..], b"<?xpacket end"))
+    }
+    if text.len() > 1 && (text[0] == 0 || text[0] > 253 || text[1] == 0) { return false }
+    let odd: u64 = 0
+    for c in text { if c < 9 && c > 0 || c > 13 && c < ' ' { odd += 1 } }
+    odd >= MANY
+}

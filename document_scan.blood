@@ -1,0 +1,452 @@
+/// Walks through a PDF once, from front to back: its objects, the packed data inside them, and
+/// every place that no object explains.
+namespace stillopens.document
+
+/// `from..to` in the file.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// An object's number, and where it stands or should stand.
+@derive(Copy)
+priv struct Place { id: u64, at: u64 }
+
+/// Damaged streams: all, and how many of them hold pictures or extra information.
+@derive(Copy)
+priv struct Tally { all: u64 = 0, pictures: u64 = 0, extras: u64 = 0 }
+
+/// What reading the whole file found. Objects, tables and holes are in the order of the file.
+priv struct Walk {
+    objects: Vec<Place> = [],
+    /// Stretches that hold something no reader understands.
+    holes: Vec<Span> = [],
+    /// Where the file's own tables of contents start, and where the file says that they do.
+    tables: Vec<u64> = [],
+    links: Vec<u64> = [],
+    /// What they say about objects.
+    promised: Vec<Place> = [],
+    /// Objects that lost a block of their text.
+    garbled: u64 = 0,
+    /// Streams that don't unpack.
+    broken: Tally = Tally {},
+    /// Streams that unpack, but stop early or don't fit their checksum; and those that fit.
+    wrong: Tally = Tally {},
+    right: u64 = 0,
+    /// Packed tables of contents that don't unpack. They are never locked.
+    broken_tables: u64 = 0,
+    /// A table of contents lost a block.
+    table_garbled: bool = false,
+    locked: bool = false,
+    too_big: bool = false,
+    /// The end mark is there, and no object or table follows it.
+    has_end: bool = false,
+    /// So is the place of the last table in front of it.
+    has_start: bool = false,
+}
+
+/// The next place of these words, so that all searches together read the file once.
+@derive(Copy)
+priv struct Next { endobj: u64 = 0, endstream: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Filter { Flate, Ascii85, Jpeg, Other }
+
+@derive(Copy, Eq)
+priv enum Holds {
+    Anything,
+    Picture,
+    /// A colour profile, or a description of the file. Readers show the pages without them.
+    Extra,
+    Objects,
+    Table,
+}
+
+@derive(Copy, Eq)
+priv enum Key { Length, Filter, Type, Subtype, External, Components, Lock, Older, Other }
+
+/// What the front part of an object says: everything up to `stream` or `endobj`.
+priv struct Head {
+    /// Where reading goes on.
+    at: u64,
+    has_stream: bool = false,
+    has_text: bool = false,
+    /// Bytes that no writer puts there.
+    odd: u64 = 0,
+    /// So many of them, or so many zeros, that a block is lost.
+    garbled: bool = false,
+    /// Holds something unreadable that can be only sloppy.
+    unclear: bool = false,
+    length: Option<u64> = .None,
+    filters: Vec<Filter> = [],
+    holds: Holds = .Anything,
+    is_text: bool = false,
+    /// The data is in another file.
+    external: bool = false,
+    locked: bool = false,
+    older: Option<u64> = .None,
+}
+
+/// A lost disk block or a copy that stopped leaves long runs of zeros; a writer never does, though
+/// one zero counts as a space.
+priv const ZEROS: [u8; 64] = [0u8; 64]
+
+/// Fewer bytes that can't be there than this are sloppy writing, more are a lost block.
+priv const MANY: u64 = 32
+
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12 || c == 0 }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_delimiter(c: u8) -> bool {
+    match c { '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%' => true, _ => false }
+}
+
+/// The end of the word that starts at `from`.
+priv fn word_end(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && !is_space(data[i]) && !is_delimiter(data[i]) { i += 1 }
+    i
+}
+
+/// Counts the bytes that no writer puts into a word. A name may hold letters that aren't English.
+priv fn count_odd(word: [u8], is_name: bool) -> u64 {
+    let odd: u64 = 0
+    for c in word { if c < ' ' || c == 127 || (c > 127 && !is_name) { odd += 1 } }
+    odd
+}
+
+priv fn note_word(word: [u8], is_name: bool, mut head: Head) {
+    let odd = count_odd(word, is_name)
+    if odd == 0 { return }
+    head.unclear = true
+    // Behind a text, this can be the rest of it when a bracket inside wasn't marked.
+    if head.has_text { return }
+    head.odd += odd
+    if head.odd >= MANY { head.garbled = true }
+}
+
+/// The end of the comment that starts at `from`: the end of its line, or a lost block.
+priv fn comment_end(data: [u8], from: u64) -> u64 {
+    let end = std.bytes.find_byte2(data, from, data.len(), '\n', '\r')
+    std.bytes.find(data, from, end, ZEROS)
+}
+
+/// Past at most 16 spaces, or a hostile file could make many objects point at one long stretch.
+priv fn skip_spaces(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && i - from < 16 && is_space(data[i]) { i += 1 }
+    i
+}
+
+/// A whole number, or nothing. 18 digits always fit.
+priv fn number(word: [u8]) -> Option<u64> {
+    if word.len() == 0 || word.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in word {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Where `12 0 obj` starts, when the word `obj` stands at `at`.
+priv fn header_start(data: [u8], floor: u64, at: u64) -> Option<u64> {
+    let i = at
+    for _ in 0..2 {
+        let spaces = i
+        while i > floor && spaces - i < 16 && is_space(data[i - 1]) { i -= 1 }
+        if i == spaces { return .None }
+        let digits = i
+        while i > floor && is_digit(data[i - 1]) { i -= 1 }
+        if i == digits { return .None }
+    }
+    .Some(i)
+}
+
+/// The end of the text in round brackets that opens at `from`.
+priv fn text_end(data: [u8], from: u64, limit: u64) -> Option<u64> {
+    let deep: u64 = 0
+    let i = from
+    while i < limit {
+        let c = data[i]
+        if c == '\\' { i += 1 }
+        else if c == '(' { deep += 1 }
+        else if c == ')' {
+            deep -= 1
+            if deep == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn key_of(name: [u8]) -> Key {
+    if name.eq(b"Length") { .Length }
+    else if name.eq(b"Filter") { .Filter }
+    else if name.eq(b"Type") { .Type }
+    else if name.eq(b"Subtype") { .Subtype }
+    else if name.eq(b"F") { .External }
+    else if name.eq(b"N") { .Components }
+    else if name.eq(b"Encrypt") { .Lock }
+    else if name.eq(b"Prev") || name.eq(b"XRefStm") { .Older }
+    else { .Other }
+}
+
+priv fn filter_of(name: [u8]) -> Filter {
+    if name.eq(b"FlateDecode") || name.eq(b"Fl") { .Flate }
+    else if name.eq(b"ASCII85Decode") || name.eq(b"A85") { .Ascii85 }
+    else if name.eq(b"DCTDecode") || name.eq(b"DCT") { .Jpeg }
+    else { .Other }
+}
+
+/// Reads an object from `from` on. With `only_dictionary` it stops where the first `<< >>` ends.
+priv fn read_head(data: [u8], from: u64, only_dictionary: bool, mut next: Next) -> Head {
+    let head = Head { at: from }
+    let deep: u64 = 0
+    // Directly inside the outer dictionary, names and values take turns.
+    let key: Key = .Other
+    let wants_key = true
+    let zeros: u64 = 0
+    while head.at < data.len() {
+        let c = data[head.at]
+        if c == 0 {
+            zeros += 1
+            if zeros == ZEROS.len() { head.garbled = true }
+            head.at += 1
+            continue
+        }
+        zeros = 0
+        if is_space(c) { head.at += 1; continue }
+        if c == '%' { head.at = comment_end(data, head.at); continue }
+        if deep == 1 && !wants_key && !std.bytes.starts_with(data[head.at..], b"null") {
+            if key == .Lock { head.locked = true }
+            if key == .External { head.external = true }
+        }
+        let double = data.len() - head.at > 1 && data[head.at + 1] == c
+        if c == '[' || (c == '<' && double) {
+            deep += 1
+            head.at += if c == '[' { 1 } else { 2 }
+            continue
+        }
+        if c == ']' || (c == '>' && double) {
+            if deep > 0 { deep -= 1 }
+            head.at += if c == ']' { 1 } else { 2 }
+            wants_key = true
+            if deep == 0 && only_dictionary { return head }
+            continue
+        }
+        if c == '(' {
+            head.has_text = true
+            wants_key = true
+            if next.endobj < head.at { next.endobj = std.bytes.find(data, head.at, data.len(), b"endobj") }
+            // Without an end, a bracket inside the text wasn't marked: that alone is only sloppy.
+            let closed = text_end(data, head.at, next.endobj)
+            let end = closed ?? next.endobj
+            if closed is .None { head.unclear = true }
+            // Zeros prove damage, unless they only fill up the end of the text.
+            if std.bytes.find(data, head.at, end, ZEROS) < end && (closed is .None || data[end - 2] != 0) { head.garbled = true }
+            head.at = end
+            continue
+        }
+        if c == '/' {
+            let end = word_end(data, head.at + 1)
+            let name = data[head.at + 1..end]
+            note_word(name, true, mut head)
+            head.at = end
+            if deep == 1 && wants_key {
+                key = key_of(name)
+                wants_key = false
+                // The last of two equal keys counts.
+                if key == .Filter { head.filters.clear() }
+                continue
+            }
+            if key == .Filter && head.filters.len() < 2 { head.filters.push(filter_of(name)) }
+            if deep != 1 { continue }
+            wants_key = true
+            if key == .Type && name.eq(b"XRef") { head.holds = .Table }
+            if key == .Type && name.eq(b"ObjStm") { head.holds = .Objects }
+            if key == .Type && name.eq(b"Metadata") { head.holds = .Extra; head.is_text = true }
+            if key == .Subtype && name.eq(b"Image") { head.holds = .Picture }
+            continue
+        }
+        let end = word_end(data, head.at)
+        if end == head.at {
+            // `<` and `>` around numbers: the end of a value.
+            if c == '>' { wants_key = true }
+            head.at += 1
+            continue
+        }
+        let word = data[head.at..end]
+        if word.eq(b"endobj") { head.at = end; return head }
+        if word.eq(b"stream") { head.at = end; head.has_stream = true; return head }
+        if word.eq(b"endstream") || word.eq(b"xref") || word.eq(b"trailer") || word.eq(b"startxref") { return head }
+        if word.eq(b"obj") && header_start(data, from, head.at) is .Some(start) { head.at = start; return head }
+        note_word(word, false, mut head)
+        head.at = end
+        if deep != 1 { continue }
+        if wants_key {
+            // The end of `12 0 R`: the value stands somewhere else.
+            if word.eq(b"R") && key == .Length { head.length = .None }
+            if word.eq(b"R") && key == .Filter { head.filters.push(.Other) }
+            continue
+        }
+        wants_key = true
+        if key == .Length { head.length = number(word) }
+        if key == .Older { head.older = number(word) }
+        if key == .Components && head.holds == .Anything { head.holds = .Extra }
+    }
+    head
+}
+
+/// Reads the whole file.
+priv fn walk(data: [u8]) -> Walk {
+    let w = Walk {}
+    let next = Next {}
+    let room = new_room()
+    let front = std.num.min(data.len(), 1024)
+    let is_for_web = std.bytes.find(data, 0, front, b"/Linearized") < front
+    let at: u64 = 0
+    let hole: Option<u64> = .None
+    let in_table = false
+    let odd: u64 = 0
+    // The number behind the last `startxref`, and where that number ends.
+    let last = Place { id: 0, at: 0 }
+    while at < data.len() {
+        let c = data[at]
+        if c != 0 && is_space(c) { at += 1; continue }
+        if c == '%' {
+            let end = comment_end(data, at)
+            // A file made for the web has a first end mark near its beginning, with a zero in front of it.
+            if std.bytes.find(data, at, end, b"%%EOF") < end { w.has_end = !(is_for_web && last.id == 0) }
+            at = end
+            continue
+        }
+        let end = word_end(data, at)
+        let word = data[at..end]
+        let object: Option<u64> = if word.eq(b"obj") { header_start(data, 0, at) } else { .None }
+        let is_table = word.eq(b"xref")
+        let is_trailer = word.eq(b"trailer")
+        let is_start = word.eq(b"startxref")
+        let is_dictionary = is_trailer || std.bytes.starts_with(data[at..], b"<<")
+        if object is .None && !is_table && !is_dictionary && !is_start && !word.eq(b"endobj") && !word.eq(b"endstream") {
+            if hole is .None { hole = .Some(at) }
+            odd += count_odd(word, false)
+            if in_table && (odd >= MANY || std.bytes.starts_with(data[at..], ZEROS)) { w.table_garbled = true }
+            at = if word.eq(b"stream") { stream_end(data, end, mut next).0 } else { std.num.max(end, at + 1) }
+            continue
+        }
+        // The two numbers in front of `obj` looked like the start of a hole.
+        let hole_end = object ?? at
+        if hole is .Some(from) && from < hole_end { w.holes.push(Span { from, to: hole_end }) }
+        hole = .None
+        in_table = is_table
+        odd = 0
+        if object is .Some(_) || is_table || is_trailer { w.has_end = false; last = Place { id: 0, at: 0 } }
+        if object is .Some(start) { at = read_object(data, start, end, mut w, mut next, mut room); continue }
+        if is_table { w.tables.push(at); at = read_rows(data, end, mut w); continue }
+        at = end
+        if is_dictionary {
+            let head = read_head(data, end, true, mut next)
+            if head.garbled { w.table_garbled = true }
+            note_table(head, mut w)
+            at = head.at
+        }
+        if is_start {
+            let from = skip_spaces(data, end)
+            let to = word_end(data, from)
+            if number(data[from..to]) is .Some(place) { w.links.push(place); last = Place { id: place, at: to }; at = to }
+        }
+    }
+    if hole is .Some(from) { w.holes.push(Span { from, to: at }) }
+    w.has_start = last.at > 0
+    // Some writers forget the end mark. When the last table stands where it should, nothing is missing,
+    // except if the first letters of the mark are there.
+    if !w.has_end && has_table_at(data, w, last.id) {
+        let rest = std.bytes.trim_ascii(data[last.at..])
+        w.has_end = rest.is_empty() || !std.bytes.starts_with(b"%%EOF", rest)
+    }
+    w
+}
+
+priv fn note_table(head: Head, mut w: Walk) {
+    if head.locked { w.locked = true }
+    if head.older is .Some(place) { w.links.push(place) }
+}
+
+/// Reads one object: its number stands at `start`, its content begins at `body`. Says where to go on.
+priv fn read_object(data: [u8], start: u64, body: u64, mut w: Walk, mut next: Next, mut room: Room) -> u64 {
+    w.objects.push(Place { id: number(data[start..word_end(data, start)]) ?? std.u64.MAX, at: start })
+    let head = read_head(data, body, false, mut next)
+    if head.holds == .Table && head.has_stream { w.tables.push(start); note_table(head, mut w) }
+    if head.garbled { w.garbled += 1 }
+    if head.garbled || head.unclear { w.holes.push(Span { from: start, to: head.at }) }
+    if !head.has_stream { return head.at }
+    let frame = find_frame(data, head, mut next)
+    let known = frame.known
+    if !head.garbled && !head.external {
+        let content = data[frame.from..frame.to]
+        let found = if head.is_text && head.filters.is_empty() && is_garbage(content) { Unpacked.Broken } else { unpack(content, head.filters, mut room) }
+        match found {
+            .Fine => {},
+            .Checked { used } => {
+                w.right += 1
+                known = frame.from + used
+                if head.holds == .Table { read_packed_rows(data, data[body..head.at], mut room.out, mut w) }
+            },
+            .Broken => if head.holds == .Table { w.broken_tables += 1 } else { count(mut w.broken, head.holds) },
+            .Wrong => count(mut w.wrong, head.holds),
+            .TooBig => w.too_big = true,
+        }
+    }
+    let from = skip_spaces(data, known)
+    if from < frame.to { w.holes.push(Span { from, to: frame.to }) }
+    frame.to
+}
+
+priv fn count(mut tally: Tally, holds: Holds) {
+    tally.all += 1
+    if holds == .Picture { tally.pictures += 1 }
+    if holds == .Extra { tally.extras += 1 }
+}
+
+/// The data of a stream.
+@derive(Copy)
+priv struct Frame {
+    from: u64,
+    /// Where `endstream` stands, or the next object when that word is gone.
+    to: u64,
+    /// How far the data goes, as far as its length tells.
+    known: u64,
+}
+
+priv fn find_frame(data: [u8], head: Head, mut next: Next) -> Frame {
+    let from = head.at
+    if from < data.len() && data[from] == '\r' { from += 1 }
+    if from < data.len() && data[from] == '\n' { from += 1 }
+    let length = head.length ?? std.u64.MAX
+    if length <= data.len() - from && std.bytes.starts_with(data[skip_spaces(data, from + length)..], b"endstream") {
+        return Frame { from, to: from + length, known: from + length }
+    }
+    let (to, is_torn) = stream_end(data, from, mut next)
+    Frame { from, to, known: if length <= to - from { from + length } else if is_torn { from } else { to } }
+}
+
+/// Where the data of a stream ends when its length doesn't help: at `endstream`, or at the end or start
+/// of an object (true) when that word is gone.
+priv fn stream_end(data: [u8], from: u64, mut next: Next) -> (u64, bool) {
+    if next.endstream < from { next.endstream = std.bytes.find(data, from, data.len(), b"endstream") }
+    let end = next.endstream
+    let at = from
+    while end - at > 3 {
+        at = std.bytes.find(data, at, end, b"obj")
+        if at == end { break }
+        if header_start(data, from, at) is .Some(start) { return (start, true) }
+        if std.bytes.ends_with(data[from..at], b"end") { return (at - 3, true) }
+        at += 3
+    }
+    if end < data.len() { return (end, false) }
+    // Without any `endstream`, the last table is the next thing we know.
+    match std.bytes.rfind(data[from..], b"startxref") { .Some(tail) => (from + tail, true), .None => (end, true) }
+}

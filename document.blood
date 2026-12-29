@@ -1,3 +1,36 @@
+/// Says whether a PDF is still whole.
 namespace stillopens.document
 
-pub fn check(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+/// Damage is only what the bytes prove: PDF readers forgive sloppy writers, and so does this check.
+pub fn check(data: [u8]) -> stillopens.Verdict { judge(data, walk(data)) }
+
+priv fn judge(data: [u8], w: Walk) -> stillopens.Verdict {
+    if !w.has_end {
+        let zeros = data.len()
+        while zeros > 0 && data[zeros - 1] == 0 { zeros -= 1 }
+        return .Damaged { why: if data.len() - zeros >= ZEROS.len() { "the rest of the file is only zeros" } else { "the end of the file is missing" } }
+    }
+    let streams = w.broken
+    // Damage hits one or two of them. A writer that ends its streams too early, or calculates the checksum
+    // wrong, does so again and again.
+    if w.wrong.all <= w.right && (w.wrong.all < 3 || w.broken.all > 0) {
+        streams = Tally { all: streams.all + w.wrong.all, pictures: streams.pictures + w.wrong.pictures, extras: streams.extras + w.wrong.extras }
+    }
+    // Without the password, every stream looks broken: only what stands outside of them counts.
+    if w.locked { streams = Tally {} }
+    let lost = count_lost(data, w)
+    let parts = w.objects.len() + lost
+    let hurt = streams.all + w.broken_tables + w.garbled + lost
+    if hurt > 0 {
+        return .Damaged {
+            why: if hurt == streams.pictures { "picture data is damaged" }
+                else if hurt == streams.extras { "extra information is damaged, the file still opens" }
+                else if hurt == 1 { "1 of $parts parts is damaged" }
+                else { "$hurt of $parts parts are damaged" },
+        }
+    }
+    if w.table_garbled || has_lost_table(data, w) { return .Damaged { why: "the inner list of its parts is damaged, it may still open" } }
+    if w.locked { return .Unchecked { why: "locked with a password" } }
+    if w.too_big { return .Unchecked { why: "too big to unpack here" } }
+    .Good
+}
