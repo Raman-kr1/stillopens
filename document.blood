@@ -11,7 +11,8 @@ priv fn judge(data: [u8], w: Walk) -> stillopens.Verdict {
         return .Damaged { why: if data.len() - zeros >= ZEROS.len() { "the rest of the file is only zeros" } else { "the end of the file is missing" } }
     }
     let streams = w.broken
-    // Damage hits one or two checksums. A writer that calculates them wrong does so again and again.
+    // Damage hits one or two of them. A writer that ends its streams too early, or calculates the checksum
+    // wrong, does so again and again.
     if w.wrong.all <= w.right && (w.wrong.all < 3 || w.broken.all > 0) {
         streams = Tally { all: streams.all + w.wrong.all, pictures: streams.pictures + w.wrong.pictures, extras: streams.extras + w.wrong.extras }
     }

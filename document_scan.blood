@@ -14,15 +14,16 @@ priv struct Place { id: u64, at: u64 }
 @derive(Copy)
 priv struct Tally { all: u64 = 0, pictures: u64 = 0, extras: u64 = 0 }
 
-/// What reading the whole file found. Objects and holes are in the order of the file.
+/// What reading the whole file found. Objects, tables and holes are in the order of the file.
 priv struct Walk {
     objects: Vec<Place> = [],
     /// Stretches that hold something no reader understands.
     holes: Vec<Span> = [],
-    /// What the file's own tables of contents say about objects.
-    promised: Vec<Place> = [],
-    /// Places where the file says that a table of contents starts.
+    /// Where the file's own tables of contents start, and where the file says that they do.
+    tables: Vec<u64> = [],
     links: Vec<u64> = [],
+    /// What they say about objects.
+    promised: Vec<Place> = [],
     /// Objects that lost a block of their text.
     garbled: u64 = 0,
     /// Streams that don't unpack.
@@ -344,8 +345,8 @@ priv fn walk(data: [u8]) -> Walk {
         odd = 0
         if object is .Some(_) || is_table || is_trailer { w.has_end = false; last = Place { id: 0, at: 0 } }
         if object is .Some(start) { at = read_object(data, start, end, mut w, mut next, mut room); continue }
+        if is_table { w.tables.push(at); at = read_rows(data, end, mut w); continue }
         at = end
-        if is_table { at = read_rows(data, end, mut w) }
         if is_dictionary {
             let head = read_head(data, end, true, mut next)
             if head.garbled { w.table_garbled = true }
@@ -378,7 +379,7 @@ priv fn note_table(head: Head, mut w: Walk) {
 priv fn read_object(data: [u8], start: u64, body: u64, mut w: Walk, mut next: Next, mut room: Room) -> u64 {
     w.objects.push(Place { id: number(data[start..word_end(data, start)]) ?? std.u64.MAX, at: start })
     let head = read_head(data, body, false, mut next)
-    if head.holds == .Table { note_table(head, mut w) }
+    if head.holds == .Table && head.has_stream { w.tables.push(start); note_table(head, mut w) }
     if head.garbled { w.garbled += 1 }
     if head.garbled || head.unclear { w.holes.push(Span { from: start, to: head.at }) }
     if !head.has_stream { return head.at }

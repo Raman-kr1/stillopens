@@ -9,11 +9,9 @@ priv fn in_hole(data: [u8], w: Walk, place: u64) -> bool {
     i > 0 && from < w.holes[i - 1].to
 }
 
-/// Whether a table of contents starts at `place`.
+/// Whether a table of contents starts at `place`, or behind the spaces there.
 priv fn has_table_at(data: [u8], w: Walk, place: u64) -> bool {
-    let at = skip_spaces(data, std.num.min(place, data.len()))
-    let i = w.objects.view_of().partition_point { o => o.at < at }
-    std.bytes.starts_with(data[at..], b"xref") || (i < w.objects.len() && w.objects[i].at == at)
+    (try w.tables.binary_search(skip_spaces(data, std.num.min(place, data.len())))) is .Ok(_)
 }
 
 /// Whether a table of contents should start where nothing readable is left. One that is merely
