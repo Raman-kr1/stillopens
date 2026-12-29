@@ -1,0 +1,264 @@
+/// The photos come from testdata/photo, made by its `make.sh`. `blood test` runs in the package folder, so
+/// their paths start there. The tests change them in memory.
+namespace stillopens.photo
+
+priv const NAMES: [str; 10] = ["plain", "layers", "layers_parts", "parts", "separate", "grey", "dot", "print", "camera", "deep"]
+
+priv fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("testdata/photo/$name.jpg")? }
+
+priv fn damaged(why: str) -> stillopens.Verdict { .Damaged { why: why.clone() } }
+
+priv fn unchecked(why: str) -> stillopens.Verdict { .Unchecked { why: why.clone() } }
+
+/// `data` with `new` instead of the bytes `from..to`.
+priv fn swap(data: [u8], from: u64, to: u64, new: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data[..from])
+    out.push_bytes(new)
+    out.push_bytes(data[to..])
+    out
+}
+
+priv fn insert(data: [u8], at: u64, new: [u8]) -> Vec<u8> { swap(data, at, at, new) }
+
+priv fn put(data: [u8], at: u64, new: [u8]) -> Vec<u8> { swap(data, at, at + new.len(), new) }
+
+/// Where the first `mark` is, from `at` on.
+priv fn place(data: [u8], at: u64, mark: [u8]) -> u64 {
+    let found = std.bytes.find(data, at, data.len(), mark)
+    assert found < data.len()
+    found
+}
+
+/// Two bytes for `n`.
+priv fn pair(n: u64) -> [u8; 2] { [(n >> 8).to_u8(), (n & 255).to_u8()] }
+
+/// `data` with another height in its header.
+priv fn with_height(data: [u8], height: u64) -> Vec<u8> { put(data, place(data, 0, b"\xff\xc0") + 5, pair(height)) }
+
+test "healthy photos are good" {
+    provide { std.sys.Host } {
+        for name in NAMES { assert check(load(name)?) == .Good }
+    }
+}
+
+test "a photo that stops early is never good" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let data = load(name)?
+            // Without the end mark, the last two bytes, the picture is still complete. Some webcams never write it.
+            for n in 0..data.len() { assert (check(data[..n]) == .Good) == (n >= data.len() - 2) }
+        }
+    }
+}
+
+test "a changed byte never stops the checker" {
+    provide { std.sys.Host } {
+        let tried: u64 = 0
+        let noticed: u64 = 0
+        for name in NAMES {
+            let data = load(name)?
+            for i in 0..data.len() {
+                let good = data[i]
+                data[i] = match i % 3 { 0 => 0, 1 => 0xff, _ => good ^ (1u64 << (i / 3 & 7)).to_u8() }
+                tried += 1
+                if check(data) != .Good { noticed += 1 }
+                data[i] = good
+            }
+        }
+        // A photo has no checksum. Many changes only give a spot another colour, and nobody can tell.
+        assert noticed * 100 / tried > 45
+    }
+}
+
+test "what a cut photo says" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        assert check(plain[..900]) == damaged("the end of the file is missing, 50% of the picture is there")
+        assert check(insert(plain[..900], 900, Vec.filled<u8>(357, 0))) == damaged("the rest of the file is only zeros, 50% of the picture is there")
+        assert check(load("layers")?[..900]) == damaged("the end of the file is missing")
+        assert check(plain[..300]) == damaged("the end of the file is missing")
+        assert check([]) == damaged("the start of the file is damaged")
+    }
+}
+
+test "what a photo with other damage says" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        let scan = place(plain, 0, b"\xff\xda")
+        assert check(put(plain, 900, b"\xff\xd9")) == damaged("picture data stops after 50% of the picture")
+        assert check(swap(plain, 800, 820, [])) == damaged("picture data is damaged")
+        assert check(put(plain, scan + 1, b"\xd9")) == damaged("no picture can be found inside")
+        assert check(put(plain, place(plain, 0, b"\xff\xc4") + 5, b"\x07")) == damaged("the start of the file is damaged")
+        assert check(put(plain, 0, b"\x00\x00")) == damaged("the start of the file is damaged")
+        // One of the parts between two restart marks is gone.
+        let parts = load("parts")?
+        assert check(swap(parts, place(parts, 0, b"\xff\xd1"), place(parts, 0, b"\xff\xd2"), [])) == damaged("picture data is damaged")
+        // The scan of the second plane is gone.
+        let separate = load("separate")?
+        let second = place(separate, place(separate, 0, b"\xff\xda") + 2, b"\xff\xda")
+        assert check(swap(separate, second, place(separate, second + 2, b"\xff\xda"), [])) == damaged("part of the picture data is missing")
+    }
+}
+
+test "a lost block that has the right length by chance" {
+    // Grey, 192 by 8 pixels, with the common code tables. 573 bytes of zeros are exactly 24 blocks.
+    let photo: Vec<u8> = []
+    photo.push_bytes(b"\xff\xd8\xff\xdb\x00\x43\x00")
+    photo.push_bytes([1u8; 64])
+    photo.push_bytes(b"\xff\xc0\x00\x0b\x08\x00\x08\x00\xc0\x01\x00\x11\x00\xff\xda\x00\x08\x01\x00\x00\x00\x3f\x00")
+    photo.push_bytes([0u8; 573])
+    photo.push_bytes(b"\xff\xd9")
+    assert check(photo) == damaged("part of the picture data is only zeros")
+}
+
+test "bytes behind the end mark don't matter" {
+    // Phones add a film, a second picture or notes of their own.
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let data = load(name)?
+            assert check(insert(data, data.len(), data[..200])) == .Good
+            assert check(insert(data, data.len(), Vec.filled<u8>(1000, 0))) == .Good
+        }
+    }
+}
+
+test "gaps filled with one byte don't matter" {
+    provide { std.sys.Host } {
+        for name in NAMES {
+            let data = load(name)?
+            let end = data.len() - 2
+            for size in [1u64, 2, 40] {
+                assert check(insert(data, end, Vec.filled<u8>(size, 0))) == .Good
+                assert check(insert(data, end, Vec.filled<u8>(size, 0xff))) == .Good
+                assert check(insert(data[..end], end, Vec.filled<u8>(size, 0))) == .Good
+            }
+            assert check(insert(data, place(data, 0, b"\xff\xdb"), b"\xff\xff\xff")) == .Good
+            assert check(insert(data, place(data, 0, b"\xff\xda"), b"\xff\xff\xff")) == .Good
+        }
+        let parts = load("parts")?
+        assert check(insert(parts, place(parts, 0, b"\xff\xd1"), b"\xff\xff\xff")) == .Good
+    }
+}
+
+test "a few stray bytes" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        let end = plain.len() - 2
+        // Cheap cameras leave up to three behind the picture.
+        assert check(insert(plain, end, b"\x12")) == .Good
+        assert check(insert(plain, end, b"\x12\x00\x34")) == .Good
+        assert check(insert(plain, end, b"\x12\x00\x34\x56")) == damaged("picture data is damaged")
+        // In a picture made of layers they are a sign of lost data.
+        let layers = load("layers")?
+        assert check(insert(layers, layers.len() - 2, b"\x12\x00")) == damaged("picture data is damaged")
+        // In front of the picture nobody minds, and in a PDF there can be some before the first mark.
+        assert check(insert(plain, place(plain, 0, b"\xff\xdb"), b"\x12\x00\x34\x56\x78")) == .Good
+        assert check(insert(plain, 0, b"\r\n")) == .Good
+    }
+}
+
+test "the header can be older than the height" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        let end = plain.len() - 2
+        // The height comes behind the picture data, as the format allows.
+        assert check(insert(with_height(plain, 0), end, b"\xff\xdc\x00\x04\x00\x2d")) == .Good
+        assert check(insert(with_height(plain, 65500), end, b"\xff\xdc\x00\x04\x00\x2d")) == .Good
+        assert check(with_height(plain, 0)) == damaged("the height of the picture is missing")
+        // Scanners that leave a number far too high, or too low. All rows of blocks are complete.
+        assert check(with_height(plain, 65500)) == .Good
+        assert check(with_height(plain, 16)) == .Good
+        // One row less than promised is a real gap.
+        assert check(with_height(plain, 64)) == damaged("picture data stops after 75% of the picture")
+    }
+}
+
+test "odd headers that nobody minds" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        // Films made of photos leave out the usual code tables.
+        let film = plain.clone()
+        for _ in 0..4 {
+            let at = place(film, 0, b"\xff\xc4")
+            film = swap(film, at, at + 2 + two(film, at + 2), [])
+        }
+        assert check(film) == .Good
+        // Leaving out only some of them is no habit of any writer.
+        let first = place(plain, 0, b"\xff\xc4")
+        assert check(swap(plain, first, first + 2 + two(plain, first + 2), [])) == damaged("the start of the file is damaged")
+        let scan = place(plain, 0, b"\xff\xda")
+        // Some phones write nonsense into the last bytes of this header.
+        assert check(put(plain, scan + 11, b"\x01\x4d\x11")) == .Good
+        // All planes have the same name.
+        let frame = place(plain, 0, b"\xff\xc0")
+        let same = plain.clone()
+        for i in 0..3 {
+            same[frame + 10 + 3 * i] = 7
+            same[scan + 5 + 2 * i] = 7
+        }
+        assert check(same) == .Good
+        // A restart mark behind the last part.
+        let parts = load("parts")?
+        assert check(insert(parts, parts.len() - 2, b"\xff\xd4")) == .Good
+        // Notes between the layers.
+        let layers = load("layers")?
+        let second = place(layers, place(layers, 0, b"\xff\xda") + 2, b"\xff\xc4")
+        assert check(insert(layers, second, b"\xff\xfe\x00\x06\xff\xd9\xff\xda")) == .Good
+    }
+}
+
+test "a picture made of layers can stop early if it ends properly" {
+    provide { std.sys.Host } {
+        let layers = load("layers")?
+        let last = std.bytes.rfind(layers, b"\xff\xc4") ?? 0
+        assert check(swap(layers, last, layers.len() - 2, [])) == .Good
+        assert check(layers[..last]) == damaged("the end of the file is missing")
+    }
+}
+
+test "kinds of JPEG that can't be read" {
+    provide { std.sys.Host } {
+        let plain = load("plain")?
+        for kind in b"\xc3\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcd\xce\xcf\xde\xf7" {
+            assert check(put(plain, place(plain, 0, b"\xff\xc0") + 1, [kind])) == unchecked("a rare kind of JPEG that can't be read here")
+        }
+    }
+}
+
+/// A grey picture made of layers, `side` pixels wide and high: one scan and `refined` better ones for each of the
+/// numbers `1..=numbers`. Every scan but the very first is one single code.
+priv fn grey(planes: u8, side: u64, numbers: u8, refined: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"\xff\xd8\xff\xdb\x00\x43\x00")
+    out.push_bytes([1u8; 64])
+    out.push_bytes(b"\xff\xc2")
+    out.push_bytes(pair(8 + 3 * planes.to_u64()))
+    out.push(8)
+    out.push_bytes(pair(side))
+    out.push_bytes(pair(side))
+    out.push(planes)
+    for id in 0..planes { out.push_bytes([id, 0x11, 0]) }
+    // One code for the first numbers: nothing changes. One for the others: 16,384 blocks and more are empty.
+    out.push_bytes(b"\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    out.push_bytes(b"\xff\xc4\x00\x14\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0")
+    out.push_bytes(b"\xff\xda\x00\x08\x01\x00\x00\x00\x00\x00")
+    out.push_bytes(Vec.filled<u8>(side / 8 * (side / 8) / 8, 0))
+    for k in 1..=numbers {
+        for i in 0..=refined {
+            let low = refined - i
+            out.push_bytes(b"\xff\xda\x00\x08\x01\x00\x00")
+            out.push_bytes([k, k, if i == 0 { low } else { ((low + 1) << 4) | low }])
+            out.push_bytes(b"\x00\x01")
+        }
+    }
+    out.push_bytes(b"\xff\xd9")
+    out
+}
+
+test "limits" {
+    assert check(grey(1, 1024, 1, 13)) == .Good
+    assert check(grey(1, 1024, 10, 13)) == unchecked("too many layers to check here")
+    // 255 planes with half a million blocks each.
+    assert check(grey(255, 6016, 1, 0)) == unchecked("too big to unpack here")
+}

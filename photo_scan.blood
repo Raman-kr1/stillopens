@@ -1,0 +1,308 @@
+/// Walks the compressed picture data of a JPEG number by number and keeps no pixels.
+namespace stillopens.photo
+
+/// Codes up to this many bits are found with one look into `Codes.look`; longer ones are rare.
+priv const LOOK: u64 = 10
+
+/// One table of code words. An entry of `look` holds, from the lowest byte up: how many bits to pass (the
+/// code and the value behind it), how many of the block's 64 numbers that covers, the symbol, and the
+/// length of the code alone. Zero is no entry.
+pub struct Codes {
+    known: bool = false
+    priv look: [u32; 1024] = [0; 1024]
+    /// One past the last code of each length, filled up to 16 bits.
+    priv end: [u32; 17] = [0; 17]
+    /// Added to a code of this length, it gives the place of the symbol.
+    priv offset: [u32; 17] = [0; 17]
+    priv symbols: [u8; 256] = [0; 256]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn entry(symbol: u8, len: u64) -> u32 {
+    let run = (symbol >> 4).to_u32()
+    let size = (symbol & 15).to_u32()
+    // 128: nothing more in this block.
+    let covers = if size == 0 && run < 15 { 128 } else { run + 1 }
+    (len.to_u32() + size) | (covers << 8) | (symbol.to_u32() << 16) | (len.to_u32() << 24)
+}
+
+/// Reads a table: how many codes there are of each length from 1 to 16, and their symbols. `false` if no
+/// such table can exist.
+@overflow(wrap)
+pub fn Codes.read(mut codes: Codes, counts: [u8], symbols: [u8]) -> bool {
+    codes.look = [0; 1024]
+    let code: u64 = 0
+    let next: u64 = 0
+    for len in 1..=16u64 {
+        let count = counts[len - 1].to_u64()
+        if code + count > 1u64 << len || next + count > std.num.min(symbols.len(), 256) { return false }
+        codes.offset[len] = (next - code).to_u32()
+        for _ in 0..count {
+            codes.symbols[next] = symbols[next]
+            if len <= LOOK {
+                let from = code << (LOOK - len)
+                let what = entry(symbols[next], len)
+                for i in from..from + (1u64 << (LOOK - len)) { codes.look[i] = what }
+            }
+            code += 1
+            next += 1
+        }
+        codes.end[len] = (code << (16 - len)).to_u32()
+        code <<= 1
+    }
+    codes.known = true
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn Codes.find_long(codes: view Codes, buf: u64) -> u32 {
+    let top = (buf >> 48).to_u32()
+    for len in LOOK + 1..=16u64 {
+        if top < codes.end[len] {
+            return entry(codes.symbols[(((top >> (16 - len).to_u32()) + codes.offset[len]) & 255).to_u64()], len)
+        }
+    }
+    0
+}
+
+/// The entry for the code word on top of `buf`; zero if there is no such code.
+@inline(always)
+@overflow(wrap)
+priv fn Codes.find(codes: view Codes, buf: u64) -> u32 {
+    let found = codes.look[buf >> (64 - LOOK)]
+    if found != 0 { found } else { codes.find_long(buf) }
+}
+
+/// Do zeros in the data stand for a number that isn't zero?
+pub fn Codes.reads_zeros_as_number(codes: view Codes) -> bool { ((codes.find(0) >> 16) & 15) != 0 }
+
+/// The next bits of the data, the first one on top of `buf`. Where the data ends (at a marker or the end
+/// of the file) zeros follow, and `fake` counts them.
+@derive(Copy)
+pub struct Bits { at: u64, buf: u64 = 0, len: u64 = 0, fake: u64 = 0 }
+
+/// Makes sure that `buf` holds at least 56 bits.
+@inline(always)
+@overflow(wrap)
+priv fn Bits.fill(mut bits: Bits, data: [u8]) {
+    if data.len() >= 8 && bits.at <= data.len() - 8 {
+        let word = std.bytes.load_u64_be(data, bits.at)
+        // No 0xff among these eight bytes?
+        if ((~word - 0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080) == 0 {
+            bits.buf |= word >> bits.len
+            bits.at += (63 - bits.len) >> 3
+            bits.len |= 56
+            return
+        }
+    }
+    bits = filled_slowly(data, bits.at, bits.buf, bits.len, bits.fake)
+}
+
+/// The same byte by byte. After 0xff comes a zero that isn't data, or a marker.
+@cold
+@overflow(wrap)
+priv fn filled_slowly(data: [u8], at: u64, buf: u64, len: u64, fake: u64) -> Bits {
+    let bits = Bits { at, buf, len, fake }
+    while bits.len < 56 {
+        let byte = if bits.at < data.len() { data[bits.at] } else { 0xff }
+        if byte == 0xff {
+            if data.len() < 2 || bits.at > data.len() - 2 || data[bits.at + 1] != 0 {
+                bits.fake += (63 - bits.len) & 56
+                bits.len |= 56
+                return bits
+            }
+            bits.at += 1
+        }
+        bits.at += 1
+        bits.buf |= byte.to_u64() << (56 - bits.len)
+        bits.len += 8
+    }
+    bits
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Bits.pass(mut bits: Bits, count: u64) {
+    bits.buf <<= count
+    bits.len -= count
+}
+
+/// The next `count` bits (0 to 16) as a number.
+@inline(always)
+@overflow(wrap)
+priv fn Bits.take(mut bits: Bits, count: u64) -> u64 {
+    let value = (bits.buf >> 1) >> (63 - count)
+    bits.pass(count)
+    value
+}
+
+/// Has the data ended, or is it about to end within one code word?
+@overflow(wrap)
+pub fn Bits.ran_out(bits: Bits) -> bool { bits.fake + 16 > bits.len }
+
+/// Where the first byte lies that nobody has looked at.
+@overflow(wrap)
+pub fn Bits.next_byte(bits: Bits, data: [u8]) -> u64 {
+    let at = bits.at
+    for _ in 0..(bits.len - bits.fake) >> 3 {
+        at -= 1
+        if data[at] == 0 && data[at - 1] == 0xff { at -= 1 }
+    }
+    at
+}
+
+/// Are the bits that fill up the last byte all ones, as they should be?
+@overflow(wrap)
+pub fn Bits.filled_up(bits: Bits) -> bool {
+    bits.buf | (std.u64.MAX >> ((bits.len - bits.fake) & 7)) == std.u64.MAX
+}
+
+/// How many units or blocks make sense, and the bits behind them.
+@derive(Copy)
+pub struct Walked { count: u64, bits: Bits }
+
+/// One block of a unit: the places of its two tables.
+@derive(Copy)
+pub struct Block { dc: u64 = 0, ac: u64 = 0 }
+
+/// Walks `count` units of blocks: all 64 numbers of each block (`to` is 64) or only the first (`to` is 1).
+/// Returns how many units make sense.
+@overflow(wrap)
+pub fn walk_units(data: [u8], start: u64, count: u64, unit: [Block], dc: [Codes], ac: [Codes], to: u64) -> Walked {
+    let bits = Bits { at: start }
+    for done in 0..count {
+        for block in unit {
+            bits.fill(data)
+            let first = dc[block.dc].find(bits.buf)
+            if first == 0 { return Walked { count: done, bits } }
+            bits.pass((first & 255).to_u64())
+            let k: u64 = 1
+            while k < to {
+                if bits.len < 32 { bits.fill(data) }
+                let what = ac[block.ac].find(bits.buf)
+                if what == 0 { return Walked { count: done, bits } }
+                bits.pass((what & 255).to_u64())
+                k += ((what >> 8) & 255).to_u64()
+            }
+            // Past 64 without an end: too many numbers for one block.
+            if k > 64 && k < 128 { return Walked { count: done, bits } }
+        }
+        if bits.fake > bits.len { return Walked { count: done, bits } }
+    }
+    Walked { count: count, bits }
+}
+
+/// Walks the numbers `from..=to` of `blocks.len()` blocks for the first time, and marks in `blocks` which
+/// ones aren't zero. Returns how many blocks make sense.
+@overflow(wrap)
+pub fn walk_first(data: [u8], start: u64, table: view Codes, from: u64, to: u64, mut blocks: [u64]) -> Walked {
+    let bits = Bits { at: start }
+    let at: u64 = 0
+    while at < blocks.len() {
+        let seen: u64 = 0
+        let empty: u64 = 0
+        let k = from
+        while k <= to {
+            if bits.len < 32 { bits.fill(data) }
+            let what = table.find(bits.buf)
+            if what == 0 { return Walked { count: at, bits } }
+            let run = ((what >> 20) & 15).to_u64()
+            if ((what >> 8) & 128) != 0 {
+                // Nothing more in this block, nor in the `empty` blocks after it.
+                bits.pass((what >> 24).to_u64())
+                empty = (1u64 << run) - 1 + bits.take(run)
+                break
+            }
+            bits.pass((what & 255).to_u64())
+            k += run
+            if ((what >> 16) & 15) != 0 {
+                if k > to { return Walked { count: at, bits } }
+                seen |= 1u64 << k
+            }
+            k += 1
+        }
+        if bits.fake > bits.len { return Walked { count: at, bits } }
+        blocks[at] |= seen
+        at += 1
+        if empty > blocks.len() - at { return Walked { count: at - 1, bits } }
+        at += empty
+    }
+    Walked { count: at, bits }
+}
+
+/// Passes up to 80 bits.
+@inline(always)
+@overflow(wrap)
+priv fn Bits.pass_many(mut bits: Bits, data: [u8], count: u64) {
+    let left = count
+    while left > bits.len {
+        let now = std.num.min(left, 32)
+        if bits.len < 32 { bits.fill(data) }
+        bits.pass(now)
+        left -= now
+    }
+    bits.pass(left)
+}
+
+/// Walks the numbers `from..=to` of `blocks.len()` blocks again, for one more bit of each. Returns how
+/// many blocks make sense.
+@overflow(wrap)
+pub fn walk_again(data: [u8], start: u64, table: view Codes, from: u64, to: u64, mut blocks: [u64]) -> Walked {
+    let bits = Bits { at: start }
+    let band = (std.u64.MAX >> (63 - to)) & (std.u64.MAX << from)
+    let empty: u64 = 0
+    for at in 0..blocks.len() {
+        // The codes only tell about numbers that were zero. The others have one more bit each, which comes
+        // where the codes pass them.
+        let old = blocks[at] & band
+        let zeros = ~old & band
+        let k = from
+        while empty == 0 && k <= to {
+            if bits.len < 32 { bits.fill(data) }
+            let what = table.find(bits.buf)
+            if what == 0 { return Walked { count: at, bits } }
+            let length = (what >> 24).to_u64()
+            let run = ((what >> 20) & 15).to_u64()
+            let size = ((what >> 16) & 15).to_u64()
+            if size == 0 && run < 15 {
+                bits.pass(length)
+                empty = (1u64 << run) + bits.take(run)
+                break
+            }
+            // Pass `run` zeros.
+            zeros &= zeros - if run > 0 { 1 } else { 0 }
+            zeros &= zeros - if run > 1 { 1 } else { 0 }
+            zeros &= zeros - if run > 2 { 1 } else { 0 }
+            for _ in 3..run { zeros &= zeros - 1 }
+            if size > 1 || zeros == 0 { return Walked { count: at, bits } }
+            let place = zeros.trailing_zeros()
+            blocks[at] |= size << place
+            bits.pass_many(data, length + size + place - k - run)
+            zeros &= zeros - 1
+            k = place + 1
+        }
+        if empty > 0 {
+            if old != 0 { bits.pass_many(data, (old >> k).popcount()) }
+            empty -= 1
+        }
+        if bits.fake > bits.len { return Walked { count: at, bits } }
+    }
+    Walked { count: if empty == 0 { blocks.len() } else { blocks.len() - 1 }, bits }
+}
+
+/// Passes `count` blocks that have one bit each. Returns how many of them there are.
+@overflow(wrap)
+pub fn walk_single_bits(data: [u8], start: u64, count: u64) -> Walked {
+    let bits = Bits { at: start }
+    let left = count
+    while left > 0 {
+        bits.fill(data)
+        let now = std.num.min(left, 56)
+        bits.pass(now)
+        if bits.fake > bits.len { return Walked { count: count - left, bits } }
+        left -= now
+    }
+    Walked { count: count, bits }
+}

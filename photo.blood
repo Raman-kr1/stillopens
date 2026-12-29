@@ -1,3 +1,378 @@
+/// Photos: reads a JPEG file completely and walks every block of its picture, without making any pixels.
+///
+/// A JPEG has no checksum. Damage shows when the data doesn't fit the picture: a code word that doesn't
+/// exist, too few or too many blocks, a part that never comes.
 namespace stillopens.photo
 
-pub fn check(_data: [u8]) -> stillopens.Verdict { .Unchecked { why: "not written yet" } }
+/// The file ends before its picture does. `percent` of the picture is there, if anybody can tell.
+@derive(Copy)
+priv struct Cut { percent: Option<u64> }
+
+/// Something in the file can't be right.
+priv struct Broken { why: str }
+
+/// Nobody can tell from here.
+priv struct Unknown { why: str }
+
+/// No bit of this number has come yet.
+priv const UNSENT: u8 = 255
+
+/// One plane of the picture: the brightness, or one of the colours.
+priv struct Plane {
+    id: u8
+    /// How many of its blocks one unit has, side by side and one above the other.
+    across: u64
+    down: u64
+    /// The place of its table of steps.
+    steps: u64
+    /// How many low bits are still to come, for each of the 64 numbers of a block.
+    missing: [u8; 64] = [UNSENT; 64]
+    /// For each block, the numbers that aren't zero so far. Only later scans of a progressive picture need it.
+    blocks: Vec<u64> = []
+}
+
+priv struct Picture {
+    width: u64 = 0
+    /// 0 if it comes only behind the first scan.
+    height: u64 = 0
+    /// The most blocks that a plane has in one unit.
+    across: u64 = 1
+    down: u64 = 1
+    progressive: bool = false
+    planes: Vec<Plane> = []
+    /// Units between two restart markers, or 0.
+    interval: u64 = 0
+    dc: Vec<Codes> = [Codes {}, Codes {}, Codes {}, Codes {}]
+    ac: Vec<Codes> = [Codes {}, Codes {}, Codes {}, Codes {}]
+    /// Which tables of steps are there.
+    has_steps: [bool; 4] = [false; 4]
+    scans: u64 = 0
+    /// Blocks that were visited again without costing the file any bytes.
+    visits: u64 = 0
+}
+
+/// What one scan holds.
+priv struct Scan {
+    unit: [Block; 10] = [Block {}; 10]
+    /// How many blocks of `unit` count.
+    size: u64 = 0
+    /// Units side by side, and how many of them the height of one unit of the whole picture holds.
+    row: u64 = 0
+    down: u64 = 1
+    /// Does it hold all planes completely?
+    whole: bool = false
+    /// The last of its planes.
+    plane: u64 = 0
+    from: u64
+    to: u64
+    /// Is this the first time that these numbers come?
+    first: bool
+}
+
+priv fn two(data: [u8], at: u64) -> u64 { std.bytes.load_u16_be(data, at).to_u64() }
+
+priv fn parts(length: u64, part: u64) -> u64 { (length + part - 1) / part }
+
+priv fn is_restart(code: u8) -> bool { code >= 0xd0 && code <= 0xd7 }
+
+/// Where the next marker is (0xff and its code), or the end of the data.
+priv fn next_marker(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() {
+        at = std.bytes.find_byte(data, at, data.len(), 0xff)
+        if data.len() - at < 2 { break }
+        if data[at + 1] != 0 && data[at + 1] != 0xff { return at }
+        at += 1
+    }
+    data.len()
+}
+
+/// Is `data[from..to]` nothing, or one byte again and again, as some writers fill up a gap? If that byte
+/// already came long before `from`, then it's no filling: lost data was taken for picture data.
+priv fn is_filling(data: [u8], from: u64, to: u64) -> bool {
+    let end = to
+    while end > from && data[end - 1] == 0xff { end -= 1 }
+    if end == from { return true }
+    let start = from
+    while start > 0 && from - start < 8 && data[start - 1] == data[from] { start -= 1 }
+    for i in from..end { if data[i] != data[from] { return false } }
+    from - start < 8
+}
+
+/// The number of units in a scan.
+priv fn Picture.units(picture: Picture, scan: Scan) -> u64 {
+    let height = if picture.height == 0 { 65_535 } else { picture.height }
+    scan.row * parts(height * scan.down, 8 * picture.down)
+}
+
+priv fn Picture.broken(picture: Picture) -> Broken {
+    Broken { why: if picture.scans == 0 { "the start of the file is damaged" } else { "picture data is damaged" } }
+}
+
+priv fn Picture.read_codes(mut picture: Picture, segment: [u8]) fails { Broken } {
+    let at: u64 = 0
+    while at < segment.len() {
+        if segment.len() - at < 17 || segment[at] > 0x1f || (segment[at] & 15) > 3 { fail picture.broken() }
+        let is_dc = segment[at] < 16
+        let place = (segment[at] & 3).to_u64()
+        let counts = segment[at + 1..at + 17]
+        let total: u64 = 0
+        for count in counts { total += count.to_u64() }
+        at += 17
+        if total > segment.len() - at { fail picture.broken() }
+        let symbols = segment[at..at + total]
+        at += total
+        // The symbol of a first number is its size, and that has 15 bits at most.
+        if is_dc { for symbol in symbols { if symbol > 15 { fail picture.broken() } } }
+        let fine = if is_dc { picture.dc[place].read(counts, symbols) } else { picture.ac[place].read(counts, symbols) }
+        if !fine { fail picture.broken() }
+    }
+}
+
+priv fn Picture.read_steps(mut picture: Picture, segment: [u8]) fails { Broken } {
+    let at: u64 = 0
+    while at < segment.len() {
+        let length: u64 = if segment[at] < 16 { 65 } else { 129 }
+        if segment[at] > 0x1f || (segment[at] & 15) > 3 || segment.len() - at < length { fail picture.broken() }
+        picture.has_steps[(segment[at] & 3).to_u64()] = true
+        at += length
+    }
+}
+
+priv fn Picture.read_frame(mut picture: Picture, segment: [u8]) fails { Broken } {
+    if picture.planes.len() > 0 || segment.len() < 6 || segment.len() != 6 + 3 * segment[5].to_u64() { fail picture.broken() }
+    if segment[0] != 8 && segment[0] != 12 { fail picture.broken() }
+    picture.height = two(segment, 1)
+    picture.width = two(segment, 3)
+    if picture.width == 0 { fail picture.broken() }
+    for i in 0..segment[5].to_u64() {
+        let plane = segment[6 + 3 * i..9 + 3 * i]
+        let across = (plane[1] >> 4).to_u64()
+        let down = (plane[1] & 15).to_u64()
+        if across == 0 || across > 4 || down == 0 || down > 4 || plane[2] > 3 { fail picture.broken() }
+        picture.across = std.num.max(picture.across, across)
+        picture.down = std.num.max(picture.down, down)
+        picture.planes.push(Plane { id: plane[0], across, down, steps: plane[2].to_u64() })
+    }
+    if picture.planes.is_empty() { fail picture.broken() }
+}
+
+/// The tables that every program knows. Films made of single photos leave them all out.
+priv fn Picture.use_common_codes(mut picture: Picture) {
+    let _ = picture.dc[0].read(image.jpeg.DEFAULT_DC_LUMA_COUNTS[1..17], image.jpeg.DEFAULT_DC_SYMBOLS)
+    let _ = picture.dc[1].read(image.jpeg.DEFAULT_DC_CHROMA_COUNTS[1..17], image.jpeg.DEFAULT_DC_SYMBOLS)
+    let _ = picture.ac[0].read(image.jpeg.DEFAULT_AC_LUMA_COUNTS[1..17], image.jpeg.DEFAULT_AC_LUMA_SYMBOLS)
+    let _ = picture.ac[1].read(image.jpeg.DEFAULT_AC_CHROMA_COUNTS[1..17], image.jpeg.DEFAULT_AC_CHROMA_SYMBOLS)
+}
+
+priv fn Picture.read_scan(mut picture: Picture, segment: [u8]) -> Scan fails { Broken } {
+    let count = if segment.is_empty() { 0 } else { segment[0].to_u64() }
+    if count == 0 || count > 4 || segment.len() != 4 + 2 * count { fail picture.broken() }
+    let scan = Scan { from: 0, to: 63, first: true }
+    let low: u8 = 0
+    if picture.progressive {
+        scan.from = segment[1 + 2 * count].to_u64()
+        scan.to = segment[2 + 2 * count].to_u64()
+        low = segment[3 + 2 * count] & 15
+        let high = segment[3 + 2 * count] >> 4
+        scan.first = high == 0
+        if scan.from > scan.to || scan.to > 63 || low > 13 || high != 0 && high != low + 1 { fail picture.broken() }
+        if (if scan.from == 0 { scan.to > 0 } else { count > 1 }) { fail picture.broken() }
+    }
+    // Some cameras write nonsense here for a picture that isn't progressive, and nobody minds.
+    let needs_dc = scan.from == 0 && scan.first
+    let needs_ac = scan.to > 0
+    let used: [bool; 255] = [false; 255]
+    for i in 0..count {
+        let place = picture.planes.len()
+        for j in 0..picture.planes.len() {
+            if picture.planes[j].id == segment[1 + 2 * i] && !used[j] { place = j; break }
+        }
+        if place == picture.planes.len() { fail picture.broken() }
+        used[place] = true
+        scan.plane = place
+        let dc = (segment[2 + 2 * i] >> 4).to_u64()
+        let ac = (segment[2 + 2 * i] & 15).to_u64()
+        if !picture.has_steps[picture.planes[place].steps] || needs_dc && (dc > 3 || !picture.dc[dc].known) || needs_ac && (ac > 3 || !picture.ac[ac].known) { fail picture.broken() }
+        for _ in 0..if count == 1 { 1 } else { picture.planes[place].across * picture.planes[place].down } {
+            if scan.size == 10 { fail picture.broken() }
+            scan.unit[scan.size] = Block { dc: dc & 3, ac: ac & 3 }
+            scan.size += 1
+        }
+        // A later scan goes on where the one before ended.
+        let missing = picture.planes[place].missing
+        if scan.from > 0 && missing[0] == UNSENT { fail Broken { why: "part of the picture data is missing" } }
+        for k in scan.from..=scan.to {
+            let expected = if missing[k] == UNSENT { 0 } else { missing[k] }
+            if expected != (if scan.first { 0 } else { low + 1 }) { fail Broken { why: "part of the picture data is missing" } }
+            missing[k] = low
+        }
+        picture.planes[place].missing = missing
+    }
+    // Planes together: whole units. A plane alone: its own blocks, without the ones that only fill up a unit.
+    let plane = picture.planes[scan.plane]
+    let across = if count > 1 { 1 } else { plane.across }
+    scan.row = parts(picture.width * across, 8 * picture.across)
+    scan.down = if count > 1 { 1 } else { plane.down }
+    scan.whole = !picture.progressive && count == picture.planes.len()
+    move scan
+}
+
+/// Does the data from `start` to the end marker at `end` hold whole rows of units, just not as many as the
+/// header says? Some scanners write the header before they know the height, and PDF readers show such pictures
+/// if the number is too small, or at least five times too large. `before` units came before `start`.
+priv fn Picture.has_whole_rows(picture: Picture, data: [u8], start: u64, end: u64, before: u64, scan: Scan) -> bool {
+    if !scan.whole || picture.height == 0 { return false }
+    let unit = scan.unit[0..scan.size]
+    let count = walk_units(data, start, std.u64.MAX, unit, picture.dc, picture.ac, 64).count
+    let bits = walk_units(data, start, count, unit, picture.dc, picture.ac, 64).bits
+    let found = before + count
+    let expected = picture.units(scan)
+    bits.next_byte(data) == end && bits.filled_up() && found > 0 && found % scan.row == 0 && (found > expected || expected / found >= 5)
+}
+
+/// Walks the scan whose data begins at `start`. Returns where it ends.
+priv fn Picture.walk_scan(mut picture: Picture, data: [u8], start: u64, scan: Scan) -> u64 fails { Cut, Broken, Unknown } {
+    let units = picture.units(scan)
+    let table = scan.unit[0].ac
+    if picture.progressive && scan.to > 0 && picture.planes[scan.plane].blocks.is_empty() {
+        // Each block had at least one bit in the scan of the first numbers, so this is no more than 64 times the file.
+        if units > stillopens.MAX_UNPACKED / 8 / picture.planes.len() { fail Unknown { why: "too big to unpack here" } }
+        picture.planes[scan.plane].blocks = Vec.filled<u64>(units, 0)
+    }
+    if !scan.first && scan.to > 0 {
+        picture.visits += units
+        // Real photos need 2 for each byte at most, a white one 6.
+        if picture.visits / 100 > data.len() { fail Unknown { why: "too many layers to check here" } }
+    }
+    let from = start
+    let done: u64 = 0
+    let interval: u8 = 0
+    loop {
+        let count = units - done
+        if picture.interval > 0 { count = std.num.min(count, picture.interval) }
+        let walked = Walked { count: 0, bits: Bits { at: from } }
+        if scan.to == 0 && !scan.first {
+            walked = walk_single_bits(data, from, count * scan.size)
+            walked.count /= scan.size
+        } else if scan.from == 0 {
+            walked = walk_units(data, from, count, scan.unit[0..scan.size], picture.dc, picture.ac, scan.to + 1)
+        } else {
+            let blocks = picture.planes[scan.plane].blocks.slice_mut(done, done + count)
+            walked = if scan.first { walk_first(data, from, picture.ac[table], scan.from, scan.to, mut blocks) } else { walk_again(data, from, picture.ac[table], scan.from, scan.to, mut blocks) }
+        }
+        let bits = walked.bits
+        let is_complete = walked.count == count
+        if !is_complete && !bits.ran_out() { fail picture.broken() }
+        let rest = if is_complete { bits.next_byte(data) } else { bits.at }
+        let at = next_marker(data, rest)
+        let code = if at < data.len() { data[at + 1] } else { 0 }
+        // One or two stray bytes behind a complete picture are common with cheap cameras.
+        let is_tidy = is_filling(data, rest, at) || at - rest <= 3 && bits.filled_up() && !picture.progressive
+        let before = done
+        done += walked.count
+        if is_tidy && done == units { return if is_restart(code) { at + 2 } else { at } }
+        if code == 0xd9 && picture.has_whole_rows(data, from, at, before, scan) { return at }
+        if !is_tidy { fail picture.broken() }
+        if code == 0xdc && picture.scans == 1 && data.len() - at >= 6 {
+            // The right height comes only here.
+            picture.height = two(data, at + 4)
+            if picture.units(scan) == done { return at }
+        }
+        let percent: Option<u64> = if scan.whole && picture.height > 0 { .Some(done * 100 / units) } else { .None }
+        if at == data.len() { fail Cut { percent } }
+        if code == 0xd9 && picture.height == 0 { fail Broken { why: "the height of the picture is missing" } }
+        if code == 0xd9 && percent is .Some(share) { fail Broken { why: "picture data stops after $share% of the picture" } }
+        if !is_complete || code != 0xd0 + interval { fail picture.broken() }
+        interval = (interval + 1) & 7
+        from = at + 2
+    }
+}
+
+/// Is there a lost block, all zeros, in the data of this scan? By chance it can turn into as many blocks of the
+/// picture as were lost. Flat pictures have long runs of zeros too, but only where zeros don't stand for a number:
+/// in 8,587 healthy scans where they do, there weren't even 16 in a row.
+priv fn Picture.has_hole(picture: Picture, data: [u8], scan: Scan) -> bool {
+    for block in scan.unit[0..scan.size] {
+        if scan.to > 0 && picture.ac[block.ac].reads_zeros_as_number() { return std.bytes.find(data, 0, data.len(), [0u8; 256]) < data.len() }
+    }
+    false
+}
+
+/// Reads the whole file. Returns if nothing is wrong with it.
+priv fn walk(data: [u8]) fails { Cut, Broken, Unknown } {
+    let picture = Picture {}
+    let at: u64 = 2
+    let code: u8 = 0
+    let has_codes = false
+    loop {
+        let mark = next_marker(data, at)
+        // Before the picture, stray bytes do no harm; behind it, something is lost.
+        if picture.scans > 0 && !is_filling(data, at, mark) { fail picture.broken() }
+        code = if mark < data.len() { data[mark + 1] } else { 0 }
+        // ponytail: what comes behind the end marker (a second picture, the film of a motion photo) isn't checked.
+        if code == 0 || code == 0xd8 || code == 0xd9 { break }
+        at = mark + 2
+        if code == 0x01 || is_restart(code) { continue }
+        if data.len() - at < 2 || data.len() - at < two(data, at) { fail Cut { percent: .None } }
+        if two(data, at) < 2 || code < 0xc0 { fail picture.broken() }
+        let segment = data[at + 2..at + two(data, at)]
+        at += two(data, at)
+        match code {
+            0xc4 => {
+                picture.read_codes(segment)?
+                has_codes = true
+            },
+            0xdb => picture.read_steps(segment)?,
+            0xdd => {
+                if segment.len() != 2 { fail picture.broken() }
+                picture.interval = two(segment, 0)
+            },
+            0xc0 | 0xc1 | 0xc2 => {
+                picture.progressive = code == 0xc2
+                picture.read_frame(segment)?
+            },
+            0xda => {
+                if !has_codes { picture.use_common_codes() }
+                let scan = picture.read_scan(segment)?
+                picture.scans += 1
+                let start = at
+                at = picture.walk_scan(data, at, scan)?
+                if picture.has_hole(data[start..at], scan) { fail Broken { why: "part of the picture data is only zeros" } }
+            },
+            // The height again, tables for a kind that isn't read here, comments, camera data.
+            // ponytail: the small preview and the colour profile among the camera data aren't checked.
+            0xcc | 0xdc | 0xfe => {},
+            _ if code >= 0xe0 && code <= 0xef => {},
+            _ => fail Unknown { why: "a rare kind of JPEG that can't be read here" },
+        }
+    }
+    if picture.scans == 0 && code != 0 { fail Broken { why: "no picture can be found inside" } }
+    // Without an end marker everything must have come; with one, a picture can stop at a coarser stage.
+    for plane in picture.planes {
+        for missing in plane.missing { if code != 0xd9 && missing != 0 { fail Cut { percent: .None } } }
+        if plane.missing[0] == UNSENT { fail Broken { why: "part of the picture data is missing" } }
+    }
+    if picture.scans == 0 { fail Cut { percent: .None } }
+}
+
+priv fn judge(data: [u8], cut: str) -> stillopens.Verdict {
+    try { walk(data)?; .Good } catch {
+        Cut { percent } => .Damaged { why: if percent is .Some(share) { "$cut, $share% of the picture is there" } else { cut.clone() } },
+        Broken { why } => .Damaged { why },
+        Unknown { why } => .Unchecked { why },
+    }
+}
+
+/// Reads all of `data`, a JPEG file or a JPEG picture from inside another file.
+pub fn check(data: [u8]) -> stillopens.Verdict {
+    // In a PDF, a few other bytes can come first. Further in it would only be the small preview.
+    let limit = std.num.min(data.len(), 100)
+    let start = std.bytes.find(data, 0, limit, b"\xff\xd8")
+    if start == limit { return .Damaged { why: "the start of the file is damaged" } }
+    let verdict = judge(data[start..], "the end of the file is missing")
+    if verdict == .Good { return verdict }
+    let end = data.len()
+    while end > start && data[end - 1] == 0 { end -= 1 }
+    if data.len() - end < 16 { verdict } else { judge(data[start..end], "the rest of the file is only zeros") }
+}
