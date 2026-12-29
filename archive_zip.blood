@@ -1,0 +1,275 @@
+/// ZIP files, and with them Word, Excel, PowerPoint, OpenDocument, EPUB, Java and Android files.
+namespace stillopens.archive
+
+priv const FOUR_GB: u64 = 4_294_967_296
+
+priv fn u16_at(data: [u8], at: u64) -> u64 { std.bytes.load_u16_le(data, at).to_u64() }
+priv fn u32_at(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+/// Whether `mark` stands at `at`, which may be any number a broken file came up with.
+priv fn has(data: [u8], at: u64, mark: [u8]) -> bool { at <= data.len() && std.bytes.starts_with(data[at..], mark) }
+
+/// The list of files at the end of every ZIP.
+@derive(Copy)
+priv struct List {
+    priv start: u64
+    priv end: u64
+    priv count: u64
+    /// Whether `count` is exact or only its last 16 bits.
+    priv exact: bool
+    /// What to add to every position in the list, because something was put in front of the archive.
+    priv shift: u64
+    /// Made by a program that cuts every number to 32 bits, as macOS does beyond 4 GB.
+    priv cut: bool
+    /// The comment behind the list stops early, so the last bytes of the file are gone.
+    priv comment_cut: bool
+}
+
+@derive(Copy)
+priv enum End { Missing, Broken, Split, Locked, Found { list: List } }
+
+/// Finds the last end record that leads to a readable list.
+priv fn find_list(data: [u8]) -> End {
+    let end: End = .Missing
+    let limit = data.len()
+    while std.bytes.rfind(data[..limit], b"PK\x05\x06") is .Some(at) {
+        limit = at
+        if data.len() - at < 22 { continue }
+        end = read_end(data, at)
+        if !(end is .Broken) { break }
+    }
+    end
+}
+
+priv fn read_end(data: [u8], at: u64) -> End {
+    let end = at
+    let part = u16_at(data, at + 4)
+    let count = u16_at(data, at + 10)
+    let size = u32_at(data, at + 12)
+    let told = u32_at(data, at + 16)
+    let comment = u16_at(data, at + 20)
+    let behind = data.len() - at - 22
+    let exact = false
+    let sealed = false
+    if at >= 76 && has(data, at - 20, b"PK\x06\x07") {
+        // The big end record is where this pointer says or, behind something put in front, right before the pointer.
+        let big = std.bytes.load_u64_le(data, at - 12)
+        if !has(data, big, b"PK\x06\x06") { big = at - 76 }
+        if big <= at - 76 && has(data, big, b"PK\x06\x06") {
+            end = big
+            part = u32_at(data, big + 16)
+            count = std.bytes.load_u64_le(data, big + 32)
+            size = std.bytes.load_u64_le(data, big + 40)
+            told = std.bytes.load_u64_le(data, big + 48)
+            exact = true
+            // Only a list that is encrypted itself needs a longer record.
+            sealed = std.bytes.load_u64_le(data, big + 4) > 44
+        }
+    }
+    if part != 0 && comment == behind { return .Split }
+    let start = told
+    if told > end || !has(data, told, b"PK\x01\x02") {
+        // An empty list has no first entry to look for.
+        if size > end || (size > 0 && !has(data, end - size, b"PK\x01\x02")) { return if sealed { .Locked } else { .Broken } }
+        start = end - size
+    }
+    let shift = if start > told { start - told } else { 0 }
+    let cut = !exact && shift > 0 && shift % FOUR_GB == 0
+    .Found(List { start, end, count, exact, shift: if cut { 0 } else { shift }, cut, comment_cut: comment > behind })
+}
+
+/// What checking the files inside found out.
+priv struct Tally {
+    priv files: u64 = 0
+    priv broken: u64 = 0
+    /// The name of the first broken file.
+    priv first: str = ""
+    priv locked: u64 = 0
+    priv unknown: u64 = 0
+    /// Packed bytes that may still be read. Files that share their bytes could make this work endless.
+    priv budget: u64
+    priv shared: bool = false
+    /// Every file is fine, but a second copy of something isn't.
+    priv sloppy: bool = false
+    priv list_ok: bool = true
+    priv d: std.compress.gzip.Decoder
+    priv scratch: Vec<u8> = []
+}
+
+@derive(Copy)
+priv enum State { Good, Broken, Locked, Unknown, Shared }
+
+/// One file as the list describes it.
+@derive(Copy)
+priv struct Entry {
+    priv head: [u8]
+    priv name: [u8]
+    priv crc: u32
+    priv packed: u64
+    priv plain: u64
+    priv at: u64
+}
+
+priv fn read_entry(head: [u8], name: [u8], more: [u8]) -> Entry {
+    let e = Entry { head, name, crc: std.bytes.load_u32_le(head, 16), packed: u32_at(head, 20), plain: u32_at(head, 24), at: u32_at(head, 42) }
+    // Numbers that don't fit into 32 bits are in an extra field instead.
+    let extra = more
+    while extra.len() >= 4 {
+        let size = u16_at(extra, 2)
+        if size > extra.len() - 4 { break }
+        if u16_at(extra, 0) == 1 {
+            let r = std.bytes.Reader.new(extra[4..4 + size])
+            if e.plain == 0xffff_ffff { e.plain = r.u64_le() ?? e.plain }
+            if e.packed == 0xffff_ffff { e.packed = r.u64_le() ?? e.packed }
+            if e.at == 0xffff_ffff { e.at = r.u64_le() ?? e.at }
+            break
+        }
+        extra = extra[4 + size..]
+    }
+    e
+}
+
+/// `last` is where the data of the file before ends.
+priv fn check_entry(data: [u8], mut list: List, e: Entry, mut last: u64, mut t: Tally) -> State {
+    if e.at > data.len() { return .Broken }
+    let at = e.at + list.shift
+    if !has(data, at, b"PK\x03\x04") && has(data, e.at, b"PK\x03\x04") { list.shift = 0; at = e.at }
+    // There the files are in order, which shows how often 4 GB are missing.
+    if list.cut && at < last { at += (last - at + FOUR_GB - 1) / FOUR_GB * FOUR_GB }
+    if !has(data, at, b"PK\x03\x04") || data.len() - at < 30 { return .Broken }
+    let local = data[at..]
+    let begin = 30 + u16_at(local, 26) + u16_at(local, 28)
+    if begin > local.len() || e.packed > local.len() - begin { return .Broken }
+    let end = begin + e.packed
+    while list.cut && local.len() - end >= FOUR_GB && !starts_part(local[end..]) { end += FOUR_GB }
+    last = at + end
+    if end - begin > t.budget { return .Shared }
+    t.budget -= end - begin
+    let packed = local[begin..end]
+    let empty = packed.len() == 0 && e.plain == 0
+    if !empty && u16_at(e.head, 8) & 1 != 0 { return .Locked }
+    let method = u16_at(e.head, 10)
+    let ok = empty || match method {
+        // Some programs never fill in the checksum.
+        0 => e.packed == e.plain && (e.crc == 0 || std.hash.crc32(packed) == e.crc),
+        8 => unpacks(mut t, packed, e.plain, e.crc),
+        _ => return if method == u16_at(local, 8) { .Unknown } else { .Broken },
+    }
+    if !ok { return .Broken }
+    if one_bit_wrong(e, local, local[end..]) { t.sloppy = true }
+    .Good
+}
+
+/// Whether the next part of a ZIP starts here.
+priv fn starts_part(data: [u8]) -> bool { has(data, 0, b"PK\x07\x08") || has(data, 0, b"PK\x03\x04") || has(data, 0, b"PK\x01\x02") }
+
+/// Checks packed data inside of a ZIP. The gzip reader compares length and checksum by itself, so it gets the
+/// data in the gzip frame that a ZIP leaves out.
+priv fn unpacks(mut t: Tally, packed: [u8], plain: u64, crc: u32) -> bool {
+    let files = t.d.members()
+    let bytes = t.d.bytes_out()
+    let first = try {
+        unpack(mut t.d, b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", mut t.scratch)?
+        unpack(mut t.d, packed, mut t.scratch)?
+        let tail = [0u8; 8]
+        std.bytes.store_u32_le_slice(mut tail, 0, crc)
+        std.bytes.store_u32_le_slice(mut tail, 4, (plain & 0xffff_ffff).to_u32())
+        unpack(mut t.d, tail, mut t.scratch)?
+        let made = t.d.bytes_out() - bytes
+        t.d.members() == files + 1 && t.d.staged_input() == 0 && (made == plain || made & 0xffff_ffff == plain)
+    }
+    if first is .Ok(true) { return true }
+    t.d = new_decoder()
+    // Look again before calling a file broken: a few bytes too many behind the packed data do no harm, and
+    // neither does a checksum that was never filled in.
+    if plain > stillopens.MAX_UNPACKED { return false }
+    let out: Vec<u8> = []
+    let second = try { std.compress.deflate.inflate_into(packed, .{ max_out: plain, max_blocks: std.u64.MAX }, mut out)? }
+    second is .Ok(_) && out.len() == plain && (crc == 0 || std.hash.crc32(out) == crc)
+}
+
+/// A ZIP says most things about a file twice, in the list and around the data. Some programs write something
+/// else there, but a difference of one single bit is damage.
+priv fn one_bit_wrong(e: Entry, local: [u8], behind: [u8]) -> bool {
+    let list = e.head
+    let wrong: u64 = 0
+    if u16_at(local, 26) == e.name.len() { wrong += wrong_bits(local[30..30 + e.name.len()], e.name) }
+    // For empty files and folders, programs have many habits.
+    if e.plain == 0 { return wrong == 1 }
+    // The data turned out to be neither locked nor patched.
+    wrong += ((u16_at(local, 6) | u16_at(list, 8)) & 0x61).popcount()
+    wrong += wrong_bits(local[8..10], list[10..12])
+    if (u16_at(local, 6) | u16_at(list, 8)) & 8 == 0 {
+        for i in 0..3u64 {
+            let here = u32_at(local, 14 + 4 * i)
+            let there = u32_at(list, 16 + 4 * i)
+            if here != 0 && here != 0xffff_ffff && there != 0xffff_ffff { wrong += (here ^ there).popcount() }
+        }
+    } else if behind.len() >= 8 && has(behind, 0, b"PK\x07\x08") {
+        wrong += wrong_bits(behind[4..8], list[16..20])
+    }
+    wrong == 1
+}
+
+priv fn wrong_bits(a: [u8], b: [u8]) -> u64 {
+    let wrong: u64 = 0
+    for i in 0..a.len() { wrong += (a[i] ^ b[i]).popcount().to_u64() }
+    wrong
+}
+
+priv fn check_files(data: [u8], mut list: List, mut t: Tally) {
+    let at = list.start
+    let seen: u64 = 0
+    let last: u64 = 0
+    while list.end - at >= 46 && has(data, at, b"PK\x01\x02") {
+        let head = data[at..at + 46]
+        let name_len = u16_at(head, 28)
+        let extra_len = u16_at(head, 30)
+        let size = 46 + name_len + extra_len + u16_at(head, 32)
+        if size > list.end - at { break }
+        let name = data[at + 46..at + 46 + name_len]
+        let e = read_entry(head, name, data[at + 46 + name_len..at + 46 + name_len + extra_len])
+        let state = check_entry(data, mut list, e, mut last, mut t)
+        if state is .Broken || !std.bytes.ends_with(name, b"/") { t.files += 1 }
+        match state {
+            .Good => {},
+            .Broken => { t.broken += 1; if t.broken == 1 { t.first = readable(name) } },
+            .Locked => { t.locked += 1 },
+            .Unknown => { t.unknown += 1 },
+            .Shared => { t.shared = true; return },
+        }
+        at += size
+        seen += 1
+    }
+    if (if list.exact { seen != list.count } else { (seen ^ list.count) & 0xffff != 0 }) { t.list_ok = false }
+    if list.comment_cut { t.sloppy = true }
+}
+
+priv fn some_of(n: u64, all: u64, one: str, many: str) -> str { "${n} of ${all} files inside ${if n == 1 { one.clone() } else { many.clone() }}" }
+
+pub fn check_zip(data: [u8]) -> stillopens.Verdict {
+    // Twice the size of the file, so that one damaged size which reaches over other files doesn't end the check.
+    let t = Tally { budget: data.len().saturating_mul(2), d: new_decoder() }
+    let rest = data
+    while true {
+        let list = match find_list(rest) {
+            .Missing => return damaged(data, "the end of the file is missing"),
+            .Broken => return damaged(data, "the list of files inside is damaged"),
+            .Split => return .Unchecked { why: "one part of a split archive" },
+            .Locked => return .Unchecked { why: "locked with a password" },
+            .Found(list) => list,
+        }
+        check_files(rest, mut list, mut t)
+        // With another file in front, this may be an archive inside of a bigger one that lost its end.
+        if list.shift == 0 || !has(data, 0, b"PK\x03\x04") { break }
+        rest = rest[..list.shift]
+    }
+    if t.broken > 0 { return .Damaged { why: some_of(t.broken, t.files, "is damaged: ${t.first}", "are damaged, first: ${t.first}") } }
+    if !t.list_ok { return .Damaged { why: "the list of files inside is damaged" } }
+    if t.sloppy { return .Damaged { why: "extra information is damaged, the files inside still open" } }
+    if t.shared { return .Unchecked { why: "the files inside overlap, checking them could take forever" } }
+    if t.locked == t.files && t.locked > 0 { return .Unchecked { why: "locked with a password" } }
+    if t.locked > 0 { return .Unchecked { why: some_of(t.locked, t.files, "is locked with a password", "are locked with a password") } }
+    if t.unknown > 0 { return .Unchecked { why: some_of(t.unknown, t.files, NOT_READABLE, "use a compression this tool can't read") } }
+    .Good
+}
