@@ -1,5 +1,7 @@
 # stillopens
 
+[![test](https://github.com/Raman-kr1/stillopens/actions/workflows/test.yml/badge.svg)](https://github.com/Raman-kr1/stillopens/actions/workflows/test.yml)
+
 Will your files still open? `stillopens` reads the photos, documents, archives, databases and FLAC music in a folder from the first to the last byte and lists the damaged ones, each with a plain reason.
 
 ```
@@ -59,16 +61,18 @@ If your files matter, keep checksums or a second copy as well.
 
 ## How well it works
 
-2,235 public sample files, among them many strange but healthy ones, were not used while building it. Healthy ones were then damaged the way disks and copies do it. This many were found (TAR left out):
+[`exam/exam.py`](exam/exam.py) takes about 2,900 sample files that six other projects collected, among them many strange ones, and damages healthy ones the way disks and copies do it. It finds this many (TAR left out):
 
-| Damage | Found |
-|---|---|
-| The end is cut off | 265 of 266 |
-| The rest is only zeros | 264 of 266 |
-| 4 KB in the middle are missing | 264 of 266 |
-| 4 KB in the middle are zeros | 254 of 265 |
-| 4 KB in the middle come from another file | 247 of 266 |
-| One single bit has changed | 192 of 266 |
+| Damage | Found | Not found |
+|---|---|---|
+| The end is cut off | 234 of 234 | - |
+| The rest is only zeros | 233 of 234 | 1 WebP |
+| 4 KB in the middle are missing | 231 of 234 | 1 JPEG, 1 PDF, 1 ZIP |
+| 4 KB in the middle are zeros | 225 of 232 | 3 PDF, 1 FLAC, 1 JPEG, 1 WebP, 1 ZIP |
+| 4 KB in the middle come from another file | 219 of 234 | 7 PDF, 4 FLAC, 2 JPEG, 1 WebP, 1 ZIP |
+| One single bit has changed | 152 of 234 | 34 JPEG, 23 PDF, 17 WebP, 4 GIF, 3 FLAC, 1 GZIP |
+
+GitHub repeats this after every change. What the program says about the untouched samples is in [`exam/expected.txt`](exam/expected.txt).
 
 False alarms matter more. In all apps and system folders of a Mac, it checked 95,977 files and called 5 damaged: PDF files with a wrong checksum inside, which still open. If it calls a healthy file damaged, please [open an issue](../../issues) and say which program made the file.
 
@@ -85,7 +89,7 @@ blood build stillopens.main -o stillopens
 ./stillopens ~/Backup
 ```
 
-Tested on macOS and Linux, both on ARM processors. `blood test` runs the tests.
+GitHub tests it on macOS (Apple processors) and Linux (Intel/AMD). `blood test` runs the tests.
 
 Separate processes do the checking. If one of them crashes on a file or never finishes, that costs one file and not the whole run, and the file is on the list.
 

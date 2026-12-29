@@ -1,0 +1,102 @@
+damaged  Pillow/Tests/images/apng/chunk_no_fdat.png   the animation is damaged, the first picture still opens
+damaged  Pillow/Tests/images/apng/chunk_repeat_fctl.png   the animation is damaged, the first picture still opens
+damaged  Pillow/Tests/images/apng/sequence_reorder_chunk.png   the animation is damaged, the first picture still opens
+damaged  Pillow/Tests/images/apng/syntax_num_frames_zero.png   part of the picture is missing
+damaged  Pillow/Tests/images/broken.png                        picture data is damaged
+damaged  Pillow/Tests/images/broken_data_stream.png            picture data is damaged
+damaged  Pillow/Tests/images/decompression_bomb.gif            picture data is damaged
+damaged  Pillow/Tests/images/hopper_bad_exif.jpg               picture data is damaged
+skipped  Pillow/Tests/images/lossless.jpg                      a rare kind of JPEG that can't be read here
+damaged  Pillow/Tests/images/test_extents_transparency.gif     picture data is damaged
+damaged  Pillow/Tests/images/truncated_end_chunk.png           the end of the file is missing, the picture still opens
+damaged  Pillow/Tests/images/truncated_image.png               the end of the file is missing
+damaged  Pillow/Tests/images/ultrahdr.jpg                      the end of the file is missing, 0% of the picture is there
+damaged  Pillow/Tests/images/unknown_compression_method.png    extra information is damaged, the picture still opens
+damaged  Pillow/Tests/images/zero_width.gif                    picture data is damaged
+skipped  commons-compress/src/test/resources/COMPRESS-380/COMPRESS-380-dd.zip   1 of 5 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/COMPRESS-380/COMPRESS-380-readbeyondmemory.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/COMPRESS-380/COMPRESS-380.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/COMPRESS-477/split_zip_created_by_winrar/split_zip_created_by_winrar.zip   it is really a part of a split archive
+skipped  commons-compress/src/test/resources/COMPRESS-477/split_zip_created_by_zip/split_zip_created_by_zip.zip   it is really a part of a split archive
+skipped  commons-compress/src/test/resources/COMPRESS-477/split_zip_created_by_zip/split_zip_created_by_zip_zip64.zip   it is really a part of a split archive
+damaged  commons-compress/src/test/resources/COMPRESS-647/test.zip   the end of the file is missing
+skipped  commons-compress/src/test/resources/COMPRESS-692/compress-692.zip   5 of 5 files inside use a compression this tool can't read
+damaged  commons-compress/src/test/resources/org/apache/commons/compress/fuzz/crash-f2efd9eaeb86cda597d07b5e3c3d81363633c2da   10 of 14 files inside are damaged, first: ...Settings/printerSettings1.bin
+damaged  commons-compress/src/test/resources/org/apache/commons/compress/tar/paxHeaders.bin   the rest of the file is only zeros
+damaged  commons-compress/src/test/resources/org/apache/commons/compress/zip/ZipFile-method.zip   the list of files inside is damaged
+damaged  commons-compress/src/test/resources/org/apache/commons/compress/zip/createBoundedInputStream.bin   1 of 1 files inside is damaged: A
+damaged  commons-compress/src/test/resources/org/apache/commons/compress/zip/decompressNextSymbol.bin   the end of the file is missing
+skipped  commons-compress/src/test/resources/org/apache/commons/compress/zip/test-method-xz.zip   1 of 1 files inside uses a compression this tool can't read
+damaged  commons-compress/src/test/resources/synthetic/long-name/gnu-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/synthetic/long-name/pax-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-178-fail.tar   the start of the file is damaged
+damaged  commons-compress/src/test/resources/COMPRESS-279-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-351.zip        the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-356.tar        the start of the file is damaged
+damaged  commons-compress/src/test/resources/COMPRESS-529-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-530-fail.tar   the start of the file is damaged
+damaged  commons-compress/src/test/resources/COMPRESS-544_truncated_in_content-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-544_truncated_in_padding-fail.tar   the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-546.zip        the end of the file is missing
+damaged  commons-compress/src/test/resources/COMPRESS-548.zip        the end of the file is missing
+skipped  commons-compress/src/test/resources/SHRUNK.ZIP              2 of 2 files inside use a compression this tool can't read
+damaged  commons-compress/src/test/resources/apache-maven-2.2.1.zip.001   the end of the file is missing
+damaged  commons-compress/src/test/resources/bla-stored-dd-contradicts-actualsize.zip   1 of 2 files inside is damaged: test2.xml
+damaged  commons-compress/src/test/resources/bla-stored-dd-nosig.zip   1 of 2 files inside is damaged: test2.xml
+damaged  commons-compress/src/test/resources/bla-stored-dd-sizes-differ.zip   1 of 2 files inside is damaged: test2.xml
+damaged  commons-compress/src/test/resources/bla-stored-dd.zip         1 of 2 files inside is damaged: test2.xml
+skipped  commons-compress/src/test/resources/bzip2-zip.zip             1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/imploding-4Kdict-2trees.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/imploding-8Kdict-3trees.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/invalid-zip.zip           it is really a text file
+skipped  commons-compress/src/test/resources/lorem-ipsum-deflate64.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/lorem-ipsum-implode.zip   1 of 1 files inside uses a compression this tool can't read
+skipped  commons-compress/src/test/resources/moby-imploded.zip         135 of 135 files inside use a compression this tool can't read
+skipped  commons-compress/src/test/resources/moby.zip                  1 of 1 files inside uses a compression this tool can't read
+damaged  exif-samples/jpg/corrupted.jpg                                picture data is damaged
+damaged  flac-test-files/faulty/01 - wrong max blocksize.flac          sound data is damaged
+skipped  flac-test-files/faulty/03 - wrong bit depth.flac              the kind of sound changes inside the file
+skipped  flac-test-files/faulty/04 - wrong number of channels.flac     the kind of sound changes inside the file
+damaged  flac-test-files/faulty/05 - wrong total number of samples.flac   sound data is damaged, the sound still plays
+damaged  flac-test-files/faulty/06 - missing streaminfo metadata block.flac   sound data is damaged
+damaged  flac-test-files/faulty/07 - other metadata blocks preceding streaminfo metadata block.flac   sound data is damaged
+damaged  flac-test-files/faulty/08 - blocksize 65536.flac              sound data is damaged
+damaged  flac-test-files/faulty/09 - blocksize 1.flac                  sound data is damaged
+damaged  flac-test-files/faulty/11 - incorrect metadata block length.flac   sound data is damaged
+skipped  flac-test-files/uncommon/01 - changing samplerate.flac        the kind of sound changes inside the file
+skipped  flac-test-files/uncommon/02 - increasing number of channels.flac   the kind of sound changes inside the file
+skipped  flac-test-files/uncommon/03 - decreasing number of channels.flac   the kind of sound changes inside the file
+skipped  flac-test-files/uncommon/04 - changing bitdepth.flac          the kind of sound changes inside the file
+damaged  flac-test-files/uncommon/10 - file starting at frame header.flac   the beginning of the file is damaged
+damaged  flac-test-files/uncommon/11 - file starting with unparsable data.flac   the beginning of the file is damaged
+damaged  pdf.js/test/pdfs/PDFBOX-3148-2-fuzzed.pdf                     3 of 18 parts are damaged
+damaged  pdf.js/test/pdfs/REDHAT-1531897-0.pdf                         1 of 3 parts is damaged
+damaged  pdf.js/test/pdfs/bug1020226.pdf                               the end of the file is missing
+damaged  pdf.js/test/pdfs/bug1250079.pdf                               the end of the file is missing
+damaged  pdf.js/test/pdfs/bug1606566.pdf                               the beginning of the file is damaged
+damaged  pdf.js/test/pdfs/bug1980958.pdf                               the end of the file is missing
+damaged  pdf.js/test/pdfs/issue11549_reduced.pdf                       1 of 9 parts is damaged
+damaged  pdf.js/test/pdfs/issue11651.pdf                               1 of 10 parts is damaged
+damaged  pdf.js/test/pdfs/issue12841_reduced.pdf                       picture data is damaged
+damaged  pdf.js/test/pdfs/issue18042.pdf                               picture data is damaged
+damaged  pdf.js/test/pdfs/issue6069.pdf                                the end of the file is missing
+damaged  pdf.js/test/pdfs/issue9105_other.pdf                          the end of the file is missing
+damaged  pdf.js/test/pdfs/mesh_shading_empty.pdf                       the inner list of its parts is damaged, it may still open
+damaged  pdf.js/test/pdfs/multiple-filters-length-zero.pdf             picture data is damaged
+damaged  pdf.js/test/pdfs/poppler-395-0-fuzzed.pdf                     2 of 15 parts are damaged
+damaged  pdf.js/test/pdfs/poppler-742-0-fuzzed.pdf                     11 of 46 parts are damaged
+damaged  pdf.js/test/pdfs/poppler-90-0-fuzzed.pdf                      91 of 314 parts are damaged
+damaged  pdf.js/test/pdfs/scan-bad.pdf                                 picture data is damaged
+damaged  pdf.js/test/pdfs/xref_command_missing.pdf                     the inner list of its parts is damaged, it may still open
+
+2,148 files checked, 66 damaged.
+830 files not checked: 778 other types, 28 protected with a password, 24 for other reasons. See them with --all.
+
+| Damage | Found | Not found |
+|---|---|---|
+| The end is cut off | 234 of 234 | - |
+| The rest is only zeros | 233 of 234 | 1 WebP |
+| 4 KB in the middle are missing | 231 of 234 | 1 JPEG, 1 PDF, 1 ZIP |
+| 4 KB in the middle are zeros | 225 of 232 | 3 PDF, 1 FLAC, 1 JPEG, 1 WebP, 1 ZIP |
+| 4 KB in the middle come from another file | 219 of 234 | 7 PDF, 4 FLAC, 2 JPEG, 1 WebP, 1 ZIP |
+| One single bit has changed | 152 of 234 | 34 JPEG, 23 PDF, 17 WebP, 4 GIF, 3 FLAC, 1 GZIP |
